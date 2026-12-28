@@ -31,6 +31,7 @@ interface FakeClient {
   newSyncedChangeStamp?: number;
   rejectedDeletions: Set<string>;
   adoptedServerPaths: Set<string>;
+  unstorablePaths: Set<string>;
 }
 
 // Same semantics as LastSyncedHashStore's get/set/delete/deletePrefix (see lastSyncedHashStore.test.ts).
@@ -105,6 +106,7 @@ beforeEach(() => {
     skippedDownloadCount: 0,
     rejectedDeletions: new Set<string>(),
     adoptedServerPaths: new Set<string>(),
+    unstorablePaths: new Set<string>(),
   };
   noticeMessages.length = 0;
   vi.mocked(SyncClient).mockImplementation(function () {
@@ -672,6 +674,36 @@ describe("SyncPlugin -- local deletes and renames (the server decides, condition
     plugin.handleLocalDelete(f);
     plugin.handleLocalRename("public/b.md", "private/b.md");
     expect(plugin.deletedFiles).toEqual({});
+  });
+
+  it("tells the user once about paths the server can't store, and again only when that set changes", async () => {
+    const plugin = makePlugin();
+    const logged: string[] = [];
+    plugin.syncDiagnosticsLog = { log: (_level: string, m: string) => logged.push(m) };
+    const syncWith = async (paths: string[]) => {
+      client.sync.mockImplementationOnce(async () => {
+        client.unstorablePaths = new Set(paths);
+        return ok;
+      });
+      await plugin.syncNow(true);
+      await flush();
+    };
+    const notices = () => noticeMessages.filter((m) => m.includes("a .md "));
+
+    await syncWith(["a .md "]);
+    expect(notices()).toHaveLength(1);
+    expect(logged.some((m) => m.includes("a .md "))).toBe(true);
+
+    await syncWith(["a .md "]); // same set: no repeat
+    expect(notices()).toHaveLength(1);
+
+    await syncWith(["a .md ", "b .md "]); // changed: once more
+    expect(notices()).toHaveLength(2);
+    expect(notices()[1]).toContain("b .md ");
+
+    noticeMessages.length = 0;
+    await syncWith([]);
+    expect(noticeMessages.filter((m) => m.includes("Not synced") || m.includes("msg-paths-not-storable"))).toEqual([]);
   });
 
   it("tells the user (once) when the server refused deletes because another device changed those files", async () => {

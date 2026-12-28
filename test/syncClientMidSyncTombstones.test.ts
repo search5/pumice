@@ -2078,3 +2078,42 @@ describe("SyncClient -- E2EE: a merged file deleted before the next scan", () =>
     expect(t?.local_hash).toBeUndefined();
   });
 });
+
+describe("SyncClient -- paths the server can't store", () => {
+  afterEach(() => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (globalThis as any).window = globalThis;
+  });
+
+  it("collects the server's rejectedPaths into unstorablePaths, reset per sync() and kept across retried attempts", async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (globalThis as any).window = { setTimeout: (fn: () => void) => (fn(), 0) };
+    let attempt = 0;
+    const transport = fakeTransport({
+      delta: vi.fn(async () => {
+        attempt++;
+        if (attempt === 1) return { needUpload: [], needDownload: [], rejectedPaths: ["a .md "] };
+        return { needUpload: [], needDownload: [], rejectedPaths: ["b .md "] };
+      }),
+    });
+    const store = hashStore();
+    let failOnce = true;
+    store.setMany.mockImplementation(() => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("transient"); // attempt 1 fails after its Delta -> retried
+      }
+    });
+    const vault = fakeVault();
+    const a = new TextEncoder().encode("a").buffer;
+    vault.getFiles.mockReturnValue([makeFile("in-sync.md", a)]);
+    vault.readBinary.mockImplementation(async () => a);
+    const client = makeClient(transport, vault, fakeFileManager(), {}, store);
+
+    await client.sync();
+    expect([...client.unstorablePaths].sort()).toEqual(["a .md ", "b .md "]);
+
+    await client.sync(); // a new sync() starts over
+    expect([...client.unstorablePaths]).toEqual(["b .md "]);
+  });
+});

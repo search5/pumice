@@ -34,6 +34,7 @@ describe("WsSyncTransportAdapter.delta", () => {
       needUpload: ["a.md"],
       needDownload: [{ path: "b.md", modified_at_ms: 1000, size_bytes: 5, content_hash: "h", is_deleted: false }],
       conflicts: [],
+      rejectedPaths: [],
       latestChangeId: undefined,
       latestChangeStamp: undefined,
     });
@@ -72,6 +73,17 @@ describe("WsSyncTransportAdapter.delta -- conditional deletes", () => {
 
     expect(result.conflicts).toEqual([]);
     expect(result.latestChangeId).toBeUndefined();
+    expect(result.rejectedPaths).toEqual([]);
+  });
+
+  it("reads back the paths the server can't store (rejectedPaths)", async () => {
+    const ws = fakeWs();
+    ws.request.mockResolvedValue({ needUpload: [], needDownload: [], rejectedPaths: ["note .md "] });
+    const adapter = new WsSyncTransportAdapter(ws as any);
+
+    const result = await adapter.delta("vault1", []);
+
+    expect(result.rejectedPaths).toEqual(["note .md "]);
   });
 });
 

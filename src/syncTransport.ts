@@ -48,6 +48,9 @@ export interface DeltaResult {
   // The vault's latest change id as of this Delta (absent from an older server).
   latestChangeId?: number;
   latestChangeStamp?: number;
+  // Local files the server can't store (e.g. a path ending in a space on a database that ignores
+  // trailing spaces): left out of needUpload, so they never sync until renamed.
+  rejectedPaths?: string[];
 }
 
 // Already fully prepared by SyncClient -- E2EE-encrypted (or not, if E2EE is off) and hashed.

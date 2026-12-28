@@ -1527,6 +1527,23 @@ export default class SyncPlugin extends Plugin {
       );
       this.syncDiagnosticsLog.log("warn", `Server refused deletes (changed elsewhere): ${paths.join(", ")}`);
     }
+    this.notifyUnstorablePaths(client);
+  }
+
+  // Told once per distinct set: the same paths come back on every sync until renamed.
+  private notifiedUnstorable = "";
+
+  private notifyUnstorablePaths(client: SyncClient): void {
+    const paths = [...client.unstorablePaths].sort();
+    const key = paths.join("\n");
+    if (key === this.notifiedUnstorable) return;
+    this.notifiedUnstorable = key;
+    if (paths.length === 0) return;
+    const shown = paths.slice(0, 5).join(", ") + (paths.length > 5 ? ` (+${paths.length - 5})` : "");
+    new Notice(
+      t("plugins.sync.msg-paths-not-storable", "Not synced -- the server can't store these paths (rename them): {{paths}}", { paths: shown })
+    );
+    this.syncDiagnosticsLog.log("warn", `Server can't store these paths (not synced): ${paths.join(", ")}`);
   }
 
   // Names this vault's IndexedDB stores apart from other vaults' (the database namespace is shared

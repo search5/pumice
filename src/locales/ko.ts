@@ -152,6 +152,7 @@ export const ko: Record<string, string> = {
   "plugins.sync.menu-opt-view-version-history": "버전 내역 열기",
   "plugins.sync.msg-already-latest-version": "이 버전은 이미 제일 최신 버전입니다.",
   "plugins.sync.msg-conflict-backup-created": "충돌 파일 백업 생성됨: {{filename}}",
+  "plugins.sync.msg-paths-not-storable": "동기화되지 않음 -- 서버가 이 경로를 저장할 수 없습니다(이름을 바꿔 주세요): {{paths}}",
   "plugins.sync.msg-delete-rejected": "서버에서 삭제하지 않음 -- 이 기기가 마지막으로 동기화한 뒤 다른 기기에서 바뀌어 그 버전을 되살렸습니다: {{paths}}",
   "plugins.sync.msg-auto-merged": "{{filename}} 자동 병합됨 — 양쪽 변경사항 모두 반영",
   "plugins.sync.msg-merge-conflict-markers": "{{filename}}에 병합 충돌 발생 — <<<<<<< 표시된 부분을 정리하고 저장하세요",

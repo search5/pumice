@@ -47,6 +47,7 @@ export class WsSyncTransportAdapter implements SyncTransport {
       conflicts?: string[];
       latestChangeId?: number;
       latestChangeStamp?: number | null;
+      rejectedPaths?: string[];
     }>("delta_req", {
       vaultId,
       ...(options.syncedChangeId !== undefined ? { syncedChangeId: options.syncedChangeId } : {}),
@@ -63,6 +64,7 @@ export class WsSyncTransportAdapter implements SyncTransport {
     });
     return {
       conflicts: response.conflicts ?? [],
+      rejectedPaths: response.rejectedPaths ?? [],
       latestChangeId: response.latestChangeId,
       latestChangeStamp: response.latestChangeStamp ?? undefined,
       needUpload: response.needUpload,

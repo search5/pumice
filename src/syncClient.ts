@@ -254,6 +254,9 @@ export class SyncClient {
   // (another device changed it, or put its own file there). The server sent that version back.
   // Collected across every attempt of a retried sync().
   public rejectedDeletions = new Set<string>();
+  // Out: local files the server said it can't store (its rejectedPaths) -- they never sync until
+  // renamed. Collected across every attempt of a retried sync().
+  public unstorablePaths = new Set<string>();
   // The tombstones the current Delta actually sent (path -> timestamp). A tombstone that differs
   // from this was added (or re-stamped) after the Delta: the user deleted/renamed that path
   // mid-sync, and neither an upload ack nor a download may undo it. Empty outside a full sync, so
@@ -588,6 +591,7 @@ export class SyncClient {
 
   public async sync(): Promise<SyncResult> {
     this.rejectedDeletions = new Set();
+    this.unstorablePaths = new Set();
     this.adoptedServerPaths = new Set();
     let retries = 3;
     let delay = 1000;
@@ -1545,6 +1549,7 @@ export class SyncClient {
     // tombstone for a path this device never had a version of (a fresh note renamed away while
     // another device has its own file there) isn't reported; its server file just downloads.
     for (const p of deltaRes.conflicts ?? []) this.rejectedDeletions.add(p);
+    for (const p of deltaRes.rejectedPaths ?? []) this.unstorablePaths.add(p);
     let needUploadList = deltaRes.needUpload.filter((p) => !this.isDisabledByOption(p));
     // An ignored path is never written or deleted here, whatever the server lists (it has one
     // from before it was ignored, or from another device -- e.g. this plugin's own data.json);
