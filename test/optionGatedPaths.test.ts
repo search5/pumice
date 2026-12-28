@@ -109,7 +109,7 @@ describe("plugin folder files are adopted from the server, never merged or confl
     const vault = fakeVault();
     vault.adapter.exists.mockResolvedValue(true); // the plugin is already installed here
     vault.adapter.readBinary.mockResolvedValue(localJs);
-    const store = { get: vi.fn(async () => "some-older-synced-hash"), getEntry: vi.fn(async () => null), set: vi.fn() };
+    const store = { getMany: vi.fn(async () => new Map()), getServerHashes: vi.fn(async () => new Map()), setServerHash: vi.fn(), setMany: vi.fn(), delete: vi.fn(), deletePrefix: vi.fn(), get: vi.fn(async () => "some-older-synced-hash"), getEntry: vi.fn(async () => null), set: vi.fn() };
     const client = new SyncClient(
       transport,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any

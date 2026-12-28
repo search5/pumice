@@ -5,10 +5,12 @@
 // test/wsSyncTransportAdapter.test.ts) rather than needing a real socket.
 
 import type {
+  DeltaOptions,
   DeltaResult,
   DownloadedFileWire,
   HistoryVersionDownload,
   HistoryVersionEntry,
+  LocalFileMetaWire,
   PreparedUploadFile,
   PurgeResult,
   RestoreResult,
@@ -38,18 +40,31 @@ interface InFlightDownload {
 export class WsSyncTransportAdapter implements SyncTransport {
   constructor(private readonly ws: WsTransportLike) {}
 
-  async delta(vaultId: string, localFiles: Array<{ path: string; modified_at_ms: number; size_bytes: number; content_hash: string; is_deleted: boolean }>): Promise<DeltaResult> {
-    const response = await this.ws.request<{ needUpload: string[]; needDownload: WireFileMeta[] }>("delta_req", {
+  async delta(vaultId: string, localFiles: LocalFileMetaWire[], options: DeltaOptions = {}): Promise<DeltaResult> {
+    const response = await this.ws.request<{
+      needUpload: string[];
+      needDownload: WireFileMeta[];
+      conflicts?: string[];
+      latestChangeId?: number;
+      latestChangeStamp?: number | null;
+    }>("delta_req", {
       vaultId,
+      ...(options.syncedChangeId !== undefined ? { syncedChangeId: options.syncedChangeId } : {}),
+      ...(options.syncedChangeStamp !== undefined ? { syncedChangeStamp: options.syncedChangeStamp } : {}),
       localFiles: localFiles.map((f) => ({
         path: f.path,
         modifiedAtMs: f.modified_at_ms,
         sizeBytes: f.size_bytes,
         contentHash: f.content_hash,
         isDeleted: f.is_deleted,
+        ...(f.base_hash !== undefined ? { baseHash: f.base_hash } : {}),
+        ...(f.local_hash !== undefined ? { localHash: f.local_hash } : {}),
       })),
     });
     return {
+      conflicts: response.conflicts ?? [],
+      latestChangeId: response.latestChangeId,
+      latestChangeStamp: response.latestChangeStamp ?? undefined,
       needUpload: response.needUpload,
       needDownload: response.needDownload.map((f) => ({
         path: f.path,

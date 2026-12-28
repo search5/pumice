@@ -31,7 +31,7 @@ function makeClientEx(
   fileManager: ReturnType<typeof fakeFileManager>,
   opts: {
     conflictResolution?: ConflictResolution;
-    lastSyncedHashStore?: { get: (path: string) => Promise<string | null>; set: (path: string, hash: string) => void };
+    lastSyncedHashStore?: { get: (path: string) => Promise<string | null>; set: (path: string, hash: string) => void; delete?: (path: string) => void; setServerHash?: (path: string, hash: string) => void };
     hashCache?: { set: (file: TFile, hash: string) => void };
   } = {}
 ): SyncClient {
@@ -131,7 +131,7 @@ describe("SyncClient downloadFileBatch -- merge is unconditional for text, confi
     vault.getAbstractFileByPath.mockImplementation((p: string) => (p === path ? file : null));
     vault.readBinary.mockResolvedValue(enc(local));
 
-    const lastSyncedHashStore = { get: vi.fn(async () => baseHash), set: vi.fn() };
+    const lastSyncedHashStore = { get: vi.fn(async () => baseHash), set: vi.fn(), setServerHash: vi.fn() };
     // Configured resolution is deliberately "server-wins" -- if the merge attempt were still
     // gated by the configured value (only a "merge" mode used to attempt one), this would just
     // back up local and adopt the raw remote text. A genuinely new merged result (distinct from
@@ -170,7 +170,7 @@ describe("SyncClient downloadFileBatch -- merge is unconditional for text, confi
     vault.getAbstractFileByPath.mockImplementation((p: string) => (p === path ? file : null));
     vault.readBinary.mockResolvedValue(enc("local content"));
 
-    const lastSyncedHashStore = { get: vi.fn(async () => "base-hash"), set: vi.fn() };
+    const lastSyncedHashStore = { get: vi.fn(async () => "base-hash"), set: vi.fn(), setServerHash: vi.fn() };
     const client = makeClientEx(transport, vault, fakeFileManager(), { conflictResolution: "server-wins", lastSyncedHashStore });
 
     await client.applyPushedFileChange({ path, modified_at_ms: 5, size_bytes: remoteData.byteLength, content_hash: remoteHash, is_deleted: false });
@@ -333,7 +333,7 @@ describe("SyncClient downloadFileBatch -- unconditional text merge sub-cases", (
     vault.getAbstractFileByPath.mockImplementation((p: string) => (p === path ? file : null));
     vault.readBinary.mockResolvedValue(enc(local));
 
-    const lastSyncedHashStore = { get: vi.fn(async () => baseHash), set: vi.fn() };
+    const lastSyncedHashStore = { get: vi.fn(async () => baseHash), set: vi.fn(), setServerHash: vi.fn() };
     const hashCache = { set: vi.fn() };
     // "client-wins" configured here on purpose: if the merge attempt were (wrongly) gated by
     // config, client-wins would skip the download and back up the remote content instead of
@@ -378,7 +378,7 @@ describe("SyncClient downloadFileBatch -- unconditional text merge sub-cases", (
     vault.getAbstractFileByPath.mockImplementation((p: string) => (p === path ? file : null));
     vault.readBinary.mockResolvedValue(enc(local));
 
-    const lastSyncedHashStore = { get: vi.fn(async () => baseHash), set: vi.fn() };
+    const lastSyncedHashStore = { get: vi.fn(async () => baseHash), set: vi.fn(), setServerHash: vi.fn() };
     const hashCache = { set: vi.fn() };
     const client = makeClientEx(transport, vault, fakeFileManager(), { conflictResolution: "client-wins", lastSyncedHashStore, hashCache });
 
@@ -394,6 +394,8 @@ describe("SyncClient downloadFileBatch -- unconditional text merge sub-cases", (
     // A merge result is content the server doesn't have yet -- must NOT be marked confirmed-in-
     // sync (that would wrongly let a later sync skip re-uploading it).
     expect(lastSyncedHashStore.set).not.toHaveBeenCalled();
+    // ...but the server copy it merged against is recorded as seen (a delete right after must know it).
+    expect(lastSyncedHashStore.setServerHash).toHaveBeenCalledWith(path, remoteHash);
     expect(hashCache.set).toHaveBeenCalledTimes(1);
   });
 
@@ -425,7 +427,7 @@ describe("SyncClient downloadFileBatch -- unconditional text merge sub-cases", (
       vault.getAbstractFileByPath.mockImplementation((p: string) => (p === path ? file : null));
       vault.readBinary.mockResolvedValue(enc(local));
 
-      const lastSyncedHashStore = { get: vi.fn(async () => baseHash), set: vi.fn() };
+      const lastSyncedHashStore = { get: vi.fn(async () => baseHash), set: vi.fn(), setServerHash: vi.fn() };
       const hashCache = { set: vi.fn() };
       const client = makeClientEx(transport, vault, fakeFileManager(), { conflictResolution, lastSyncedHashStore, hashCache });
 
@@ -451,6 +453,8 @@ describe("SyncClient downloadFileBatch -- unconditional text merge sub-cases", (
 
       // Same reasoning as the clean-new-merge case: unresolved content must not be marked synced.
       expect(lastSyncedHashStore.set).not.toHaveBeenCalled();
+      // ...but the server copy it merged against is recorded as seen (a delete right after must know it).
+      expect(lastSyncedHashStore.setServerHash).toHaveBeenCalledWith(path, remoteHash);
     }
   );
 
@@ -477,7 +481,7 @@ describe("SyncClient downloadFileBatch -- unconditional text merge sub-cases", (
     vault.getAbstractFileByPath.mockImplementation((p: string) => (p === path ? file : null));
     vault.readBinary.mockResolvedValue(enc(local));
 
-    const lastSyncedHashStore = { get: vi.fn(async () => "pruned-base-hash"), set: vi.fn() };
+    const lastSyncedHashStore = { get: vi.fn(async () => "pruned-base-hash"), set: vi.fn(), setServerHash: vi.fn() };
     const client = makeClientEx(transport, vault, fakeFileManager(), { conflictResolution: "server-wins", lastSyncedHashStore });
 
     await client.applyPushedFileChange({ path, modified_at_ms: 350, size_bytes: remoteData.byteLength, content_hash: remoteHash, is_deleted: false });
@@ -513,7 +517,7 @@ describe("SyncClient downloadFileBatch -- unconditional text merge sub-cases", (
     vault.getAbstractFileByPath.mockImplementation((p: string) => (p === path ? file : null));
     vault.readBinary.mockResolvedValue(enc(local));
 
-    const lastSyncedHashStore = { get: vi.fn(async () => "some-base-hash"), set: vi.fn() };
+    const lastSyncedHashStore = { get: vi.fn(async () => "some-base-hash"), set: vi.fn(), setServerHash: vi.fn() };
     const client = makeClientEx(transport, vault, fakeFileManager(), { conflictResolution: "client-wins", lastSyncedHashStore });
 
     await expect(

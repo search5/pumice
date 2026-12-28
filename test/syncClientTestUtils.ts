@@ -52,6 +52,8 @@ export interface FakeVault {
     readBinary: ReturnType<typeof vi.fn>;
     writeBinary: ReturnType<typeof vi.fn>;
     remove: ReturnType<typeof vi.fn>;
+    trashSystem: ReturnType<typeof vi.fn>;
+    trashLocal: ReturnType<typeof vi.fn>;
     stat: ReturnType<typeof vi.fn>;
   };
 }
@@ -73,6 +75,8 @@ export function fakeVault(): FakeVault {
       readBinary: vi.fn(async () => new ArrayBuffer(0)),
       writeBinary: vi.fn(async () => {}),
       remove: vi.fn(async () => {}),
+      trashSystem: vi.fn(async () => true),
+      trashLocal: vi.fn(async () => {}),
       stat: vi.fn(async () => null),
     },
   };

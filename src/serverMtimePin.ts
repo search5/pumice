@@ -15,7 +15,7 @@ export function isServerMtimePinnedPath(path: string, configDir: string): boolea
 }
 
 export interface LastSyncedEntry {
-  hash: string;
+  hash?: string;
   mtimeMs?: number;
 }
 

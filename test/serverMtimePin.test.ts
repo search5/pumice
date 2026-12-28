@@ -66,7 +66,7 @@ describe("SyncClient.sync -- server mtime pinning for bookmarks.json (regression
       // 1st stat = scan, 2nd stat = the re-check right before rewriting the file
       vault.adapter.stat.mockImplementation(async () => ({ mtime: ++calls === 1 ? 9999 : statAfter, size: content.byteLength }));
     }
-    const store = { get: vi.fn(async () => hash), getEntry: vi.fn(async () => entryFor(hash)), set: vi.fn() };
+    const store = { getMany: vi.fn(async () => new Map()), getServerHashes: vi.fn(async () => new Map()), setServerHash: vi.fn(), setMany: vi.fn(), delete: vi.fn(), deletePrefix: vi.fn(), get: vi.fn(async () => hash), getEntry: vi.fn(async () => entryFor(hash)), set: vi.fn() };
     await clientWithStore(transport, vault, store).sync();
     const [, meta] = (transport.delta as unknown as { mock: { calls: unknown[][] } }).mock.calls[0] as [
       string,
@@ -124,7 +124,7 @@ describe("SyncClient.sync -- bookmarks.json is merged by the server", () => {
     vault.adapter.exists.mockImplementation(async (p: string) => p === path);
     vault.adapter.stat.mockImplementation(async (p: string) => (p === path ? { mtime: 5000, size: localContent.byteLength } : null));
     vault.adapter.readBinary.mockImplementation(async (p: string) => (p === path ? localContent : new ArrayBuffer(0)));
-    const store = { get: vi.fn(async () => opts.lastSynced), getEntry: vi.fn(async () => null), set: vi.fn() };
+    const store = { getMany: vi.fn(async () => new Map()), getServerHashes: vi.fn(async () => new Map()), setServerHash: vi.fn(), setMany: vi.fn(), delete: vi.fn(), deletePrefix: vi.fn(), get: vi.fn(async () => opts.lastSynced), getEntry: vi.fn(async () => null), set: vi.fn() };
     const client = clientWithStore(transport, vault, store);
     if (opts.e2ee) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -200,7 +200,7 @@ describe("SyncClient download -- server-merged files under E2EE", () => {
     });
     const vault = fakeVault();
     const set = vi.fn();
-    const client = clientWithStore(transport, vault, { get: vi.fn(async () => null), getEntry: vi.fn(async () => null), set });
+    const client = clientWithStore(transport, vault, { getMany: vi.fn(async () => new Map()), getServerHashes: vi.fn(async () => new Map()), setServerHash: vi.fn(), setMany: vi.fn(), delete: vi.fn(), deletePrefix: vi.fn(), get: vi.fn(async () => null), getEntry: vi.fn(async () => null), set });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (client as any).settings.enableE2EE = true;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any

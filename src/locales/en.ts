@@ -157,6 +157,7 @@ export const en: Record<string, string> = {
   "plugins.sync.menu-opt-view-version-history": "Open version history",
   "plugins.sync.msg-already-latest-version": "This version is already the latest.",
   "plugins.sync.msg-conflict-backup-created": "Conflict backup created: {{filename}}",
+  "plugins.sync.msg-delete-rejected": "Not deleted on the server -- changed on another device since this one last synced, so that version was restored: {{paths}}",
   "plugins.sync.msg-auto-merged": "Auto-merged {{filename}} — both changes kept",
   "plugins.sync.msg-merge-conflict-markers": "Merge conflict in {{filename}} — resolve the <<<<<<< markers and save",
   "plugins.sync.msg-copy-failed": "Copy failed: {{error}}",

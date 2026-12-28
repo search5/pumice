@@ -1,10 +1,16 @@
-import { TFile, Vault, FileManager, Notice, requestUrl } from "obsidian";
+import { TFile, Vault, FileManager, Notice, requestUrl, TFolder } from "obsidian";
 import { merge as mergeDiff3 } from "node-diff3";
 import { ContentHashCache } from "./contentHashCache";
 import type { LastSyncedHashStore } from "./lastSyncedHashStore";
 import { isTextFilePath } from "./textFileTypes";
 import { isMergeableConfigJson, mergeConfigJson } from "./jsonConfigMerge";
 import { isServerMtimePinnedPath, resolveReportedMtime } from "./serverMtimePin";
+import type { CachedHash } from "./contentHashCache";
+import { isIgnoredPath } from "./ignoreRule";
+
+// A deleted file's version, recorded with its tombstone (stamp: that tombstone's value -- it says
+// nothing about a later tombstone at the same path).
+export type TombstoneVersion = CachedHash & { stamp?: number };
 import { mapWithConcurrency } from "./concurrency";
 import type { SyncPluginSettings } from "./settings";
 import { t } from "./i18n";
@@ -16,7 +22,8 @@ import type { HistoryVersionEntry, PurgeResult, RemoteFileMetaWire, SyncTranspor
 // e2eePassword isn't part of SyncPluginSettings itself (it lives in app.secretStorage, see
 // tokenStore.ts) -- callers splice it in when constructing a SyncClient, so this is the actual
 // runtime shape of the settings object this class works with.
-type ClientSettings = SyncPluginSettings & { e2eePassword: string };
+// ownDataPath: this plugin's own data.json (vault-relative) -- never synced, see isIgnored.
+type ClientSettings = SyncPluginSettings & { e2eePassword: string; ownDataPath?: string };
 
 export interface SyncResult {
   uploaded: number;
@@ -132,6 +139,12 @@ async function statByPath(vault: Vault, path: string): Promise<{ mtime: number; 
 // mobile) rather than a raw fs call, so this is the only place a downloaded file's mtime ever gets
 // set -- and it happens atomically as part of the same write Obsidian already knows about, so
 // TFile.stat reflects it immediately afterward (no separate out-of-band step that could go stale).
+// A path with a segment starting with "." (".stversions/a.md", "notes/.hidden/x.md"): Obsidian
+// never indexes those, so they're only reachable through the adapter.
+function hasDotSegment(path: string): boolean {
+  return path.split("/").some((seg) => seg.startsWith("."));
+}
+
 async function writeBinaryByPath(vault: Vault, path: string, data: ArrayBuffer, mtime?: number): Promise<void> {
   const options = mtime !== undefined ? { mtime } : undefined;
   const file = vault.getAbstractFileByPath(path);
@@ -226,6 +239,59 @@ export class SyncClient {
   private updateDeletedFiles: (deleted: Record<string, number>) => Promise<void>;
   private hashCache?: ContentHashCache;
   private lastSyncedHashStore?: LastSyncedHashStore;
+  // Set once a Delta came back and its deletions were reconciled (step 3-1/3-2) -- even if sync()
+  // throws on a later step. main.ts treats queued pushes as covered from then on.
+  public deltaCompleted = false;
+  // In: the server change id as of this device's last full sync that applied everything (0 if
+  // none) -- sent with every Delta so the server can tell which versions this device has seen.
+  public syncedChangeId = 0;
+  public syncedChangeStamp: number | undefined;
+  // Out: the server's change id as of this sync's Delta, set only if this sync then applied
+  // everything it was told to (main.ts persists it as the next syncedChangeId).
+  public newSyncedChangeId: number | undefined;
+  public newSyncedChangeStamp: number | undefined;
+  // Out: tombstones the server refused -- its version there isn't the one this device had
+  // (another device changed it, or put its own file there). The server sent that version back.
+  // Collected across every attempt of a retried sync().
+  public rejectedDeletions = new Set<string>();
+  // The tombstones the current Delta actually sent (path -> timestamp). A tombstone that differs
+  // from this was added (or re-stamped) after the Delta: the user deleted/renamed that path
+  // mid-sync, and neither an upload ack nor a download may undo it. Empty outside a full sync, so
+  // a pushed download also leaves any pending local tombstone alone.
+  private sentTombstones = new Map<string, number>();
+  // Paths whose download was accepted but deliberately not written (see checkRemovedMidSync) -- a
+  // set, so a file in a batch that's retried counts once.
+  private skippedDownloadPaths = new Set<string>();
+  // For the caller of a pushed change: it was skipped and needs a full sync to settle.
+  public get skippedDownloadCount(): number {
+    return this.skippedDownloadPaths.size;
+  }
+  // Out: paths a download wrote the server's version to as-is (across every attempt of sync()).
+  public adoptedServerPaths = new Set<string>();
+  // In (main.ts keeps and persists it): per pending tombstone, the cache entry of exactly the
+  // version that was deleted (recorded when the delete happened) -- sent as the tombstone's
+  // local_hash, so the server deletes that version even when this device has no merge base for
+  // the path, or a wrong one.
+  public tombstoneVersions: Record<string, TombstoneVersion> = {};
+  // In/out (main.ts persists it): each config-dir file's version as of the last scan -- no vault
+  // event fires when one is removed, so the scan that notices the removal names this version as
+  // the tombstone's local_hash.
+  public configScanVersions: Record<string, TombstoneVersion> = {};
+  // In: the vault is indexed (Obsidian's layout is ready). Before that a file on disk can just not
+  // be indexed yet; after, one still missing from the index is a file Obsidian doesn't index.
+  public vaultIndexReady = false;
+  // Paths this sync accepted but couldn't fully apply (a conflict copy that couldn't be written, a
+  // server deletion that couldn't be applied): not failures -- a retry would only hit them again --
+  // but this device hasn't seen those versions, so the synced change cursor stays put.
+  private cursorBlockers = new Set<string>();
+  // True while internalSync() runs; false for a pushed single-file change (see skipDeletedMidSync).
+  private inFullSync = false;
+  // Paths whose download still failed after the in-sync retries (last sync) -- main.ts keeps the
+  // queued pushes for them instead of treating them as covered by the Delta.
+  public failedDownloadPaths = new Set<string>();
+  // What uploadFileBatch actually sent per path: the scan's hash can be stale (a ContentHashCache
+  // hit, then the file changed before the upload re-read it).
+  private uploadedHashByPath = new Map<string, string>();
   private onProgress?: SyncProgressCallback;
   private onRetry?: SyncRetryCallback;
   private lastProgressReportAt = 0;
@@ -333,6 +399,11 @@ export class SyncClient {
 
   // Fingerprints the current E2EE password so cached wire hashes (ContentHashCache.getWireHash)
   // can detect a password change and refuse to reuse ciphertext hashes computed under the old key.
+  // "" without E2EE.
+  private async currentKeyFingerprint(): Promise<string> {
+    return this.settings.enableE2EE && this.settings.e2eePassword ? this.getKeyFingerprint() : "";
+  }
+
   private async getKeyFingerprint(): Promise<string> {
     const password = this.settings.e2eePassword || "";
     return sha256(new TextEncoder().encode(password).buffer);
@@ -512,28 +583,12 @@ export class SyncClient {
   }
 
   private isIgnored(filePath: string): boolean {
-    const ignoreLines = this.settings.ignorePatterns
-      .split("\n")
-      .map((l: string) => l.trim())
-      .filter((l: string) => l.length > 0);
-
-    const normalizedPath = filePath.replace(/\\/g, "/");
-
-    // Built-in ignore rule
-    if (!this.settings.syncBookmarks && normalizedPath === `${this.vault.configDir}/bookmarks.json`) {
-      return true;
-    }
-
-    for (const pattern of ignoreLines) {
-      if (normalizedPath === pattern || normalizedPath.startsWith(pattern + "/")) {
-        return true;
-      }
-    }
-
-    return false;
+    return isIgnoredPath(filePath, this.settings, this.vault.configDir);
   }
 
   public async sync(): Promise<SyncResult> {
+    this.rejectedDeletions = new Set();
+    this.adoptedServerPaths = new Set();
     let retries = 3;
     let delay = 1000;
 
@@ -640,7 +695,13 @@ export class SyncClient {
       const prepared = await mapWithConcurrency(batchPaths, UPLOAD_PREP_CONCURRENCY, (uploadPath) =>
         this.prepareUploadFile(uploadPath, scannedWireBuffers)
       );
+      // One that couldn't be prepared (gone, unreadable) isn't sent: the server's version there was
+      // neither replaced nor seen, so the cursor stays put.
+      batchPaths.forEach((p, i) => {
+        if (prepared[i] === null) this.cursorBlockers.add(p);
+      });
       const files = prepared.filter((f): f is NonNullable<typeof f> => f !== null);
+      for (const f of files) this.uploadedHashByPath.set(f.path, f.contentHash);
 
       // Handle this batch's acks before preparing the next -- deliberately sequential (no
       // pipelining of batch N+1's prep against batch N's send/ack wait), same tradeoff as before.
@@ -659,17 +720,71 @@ export class SyncClient {
   // it's about to be replaced -- shared by every conflictResolution path that needs this safety
   // net (manual, server-wins, merge's can't-attempt-at-all fallback, and merge's marked-conflict
   // case).
-  private async backupLocalVersion(path: string): Promise<string> {
+  private async backupLocalVersion(path: string, target: string = path): Promise<string> {
     const oldData = await readBinaryByPath(this.vault, path);
-    const conflictPath = this.conflictBackupPath(path);
+    const conflictPath = this.conflictBackupPath(target);
     await writeBinaryByPath(this.vault, conflictPath, oldData);
     return conflictPath;
+  }
+
+  // Re-checked before every write a download makes (each await in between gives the user a chance
+  // to delete the file): a tombstone newer than this Delta goes through skipDeletedMidSync.
+  // null = go ahead and write.
+  private async checkRemovedMidSync(path: string, plainData: ArrayBuffer, serverHash: string): Promise<boolean | null> {
+    if (this.deletedMidSync(path)) return this.skipDeletedMidSync(path, plainData, serverHash);
+    return null;
+  }
+
+  // Deleted/renamed locally while a download of it was in flight (its tombstone isn't the one this
+  // Delta sent).
+  private deletedMidSync(path: string): boolean {
+    const tombstone = this.deletedFiles[path];
+    return tombstone !== undefined && tombstone !== this.sentTombstones.get(path);
+  }
+
+  // Doesn't write the download back, keeps the tombstone and records no merge base -- the next
+  // Delta settles it. But that tombstone will delete the server's (newer) version, so its content
+  // is kept as a conflict copy rather than lost. Accepted, not a failure: retrying would only hit
+  // this same skip.
+  //
+  // A pushed download (no Delta behind it) over a still-pending local tombstone isn't written or
+  // backed up either, and its hash isn't recorded as seen: the next Delta sends the tombstone with
+  // the base this device had, so the server refuses it (this device never had that edit) and the
+  // edit comes back -- reported as a refused delete.
+  private async skipDeletedMidSync(path: string, plainData: ArrayBuffer, serverHash: string): Promise<boolean> {
+    // A retried batch comes back here for the same file: its copy is already written.
+    const alreadyKept = this.skippedDownloadPaths.has(path) && !this.cursorBlockers.has(path);
+    this.skippedDownloadPaths.add(path);
+    if (alreadyKept && this.inFullSync) return true;
+    this.onLog?.("debug", `Skipped downloading ${path}: deleted/renamed locally mid-sync`);
+    if (!this.inFullSync) return true;
+    try {
+      // Never recreate a folder the user just deleted or renamed away: put the copy at the vault
+      // root instead.
+      const slash = path.lastIndexOf("/");
+      const dir = slash >= 0 ? path.slice(0, slash) : "";
+      const parentGone = dir !== "" && !(await existsByPath(this.vault, dir));
+      const target = parentGone ? path.slice(slash + 1) : path;
+      if (!parentGone) await this.ensureFolderForPath(path);
+      const conflictPath = await this.backupRemoteVersion(target, plainData);
+      // That version was seen (kept as a copy): the tombstone's base_hash, so the server deletes it.
+      this.lastSyncedHashStore?.setServerHash(path, serverHash);
+      new Notice(t("plugins.sync.msg-conflict-backup-created", "Conflict backup created: {{filename}}", { filename: pathUtil.basename(conflictPath) }));
+    } catch (backupErr) {
+      // Nowhere kept: that version isn't counted as seen (no server hash recorded, and the cursor
+      // stays put), so the server won't let the tombstone delete it. Not a failure -- a retry
+      // would only hit the same skip.
+      console.error(`Failed to back up the remote version of ${path}:`, backupErr);
+      this.cursorBlockers.add(path);
+    }
+    return true;
   }
 
   // client-wins keeps the local file exactly as-is (never overwritten), but the losing remote
   // edit -- a real change made on another device -- must not just vanish either: it's written
   // alongside as a conflict copy instead of being silently discarded, the same safety net every
-  // other resolution mode gets for whichever side loses.
+  // other resolution mode gets for whichever side loses. (Also used for a mid-sync-deleted file's
+  // server version, see skipDeletedMidSync.)
   private async backupRemoteVersion(path: string, data: ArrayBuffer): Promise<string> {
     const conflictPath = this.conflictBackupPath(path);
     await writeBinaryByPath(this.vault, conflictPath, data);
@@ -695,6 +810,9 @@ export class SyncClient {
       const baseHash = await this.lastSyncedHashStore.get(path);
       if (!baseHash) return null;
 
+      // The base must be a version in this vault's own server history: a hash that came from
+      // somewhere else (another vault's entry in the pre-0.0.39 shared store) isn't found, and
+      // nothing is merged against it.
       const history = await this.getFileHistory(path);
       const baseEntry = history.find((h) => h.content_hash === baseHash && !h.deleted);
       if (!baseEntry) return null;
@@ -750,10 +868,6 @@ export class SyncClient {
       const currentPath = file.path;
       const currentMtime = file.mtimeMs;
 
-      await this.ensureFolderForPath(currentPath);
-
-      const exists = await existsByPath(this.vault, currentPath);
-
       let plainData: ArrayBuffer = file.data;
       // calculatedHash is the hash of the wire bytes (ciphertext when E2EE is on) — reused
       // as-is for the cache when E2EE is off, since it's then already the plaintext hash
@@ -766,6 +880,15 @@ export class SyncClient {
         plainData = await this.decryptUnlessPlainConfig(currentPath, file.data);
         plainHashForCache = await sha256(plainData);
       }
+
+      // Both skip checks come before anything touches the vault (ensureFolderForPath would
+      // otherwise recreate a parent folder the user just deleted or renamed).
+      const removedBeforeWrite = await this.checkRemovedMidSync(currentPath, plainData, calculatedHash);
+      if (removedBeforeWrite !== null) return removedBeforeWrite;
+
+      await this.ensureFolderForPath(currentPath);
+
+      const exists = await existsByPath(this.vault, currentPath);
 
       let handledByMerge = false;
 
@@ -791,6 +914,9 @@ export class SyncClient {
         // server-wins/client-wins fallback applies to a text file; it always applies to a
         // non-text file, since merge is never attempted for those at all.
         const mergeAttempt = await this.tryAutoMergeConflict(currentPath, plainData);
+        // That fetched history over the network -- the user may have deleted the file meanwhile.
+        const removedDuringMerge = await this.checkRemovedMidSync(currentPath, plainData, calculatedHash);
+        if (removedDuringMerge !== null) return removedDuringMerge;
 
         if (mergeAttempt !== null && !mergeAttempt.hasConflictMarkers) {
           // Clean merge -- local's and remote's edits didn't touch the same lines. If the
@@ -814,9 +940,13 @@ export class SyncClient {
             // newer than the server's stored version and Delta will naturally resolve it to
             // need_upload next time.
             await writeBinaryByPath(this.vault, currentPath, mergedData);
+            this.lastSyncedHashStore?.setServerHash(currentPath, calculatedHash);
             new Notice(t("plugins.sync.msg-auto-merged", "Auto-merged {{filename}} — both changes kept", { filename: pathUtil.basename(currentPath) }));
             const mergedFile = this.vault.getAbstractFileByPath(currentPath);
             if (this.hashCache && mergedFile instanceof TFile) {
+              // Plain hash only (no wire hash): a merged version reaches the server only by being
+              // uploaded, and that upload's ack records it as the merge base -- the base_hash a
+              // later tombstone of this file carries, so its local_hash isn't needed.
               this.hashCache.set(mergedFile, await sha256(mergedData));
             }
             handledByMerge = true;
@@ -831,16 +961,34 @@ export class SyncClient {
           // writeSelfPath so it doesn't immediately re-upload with unresolved markers still in
           // it -- the user's own next edit (removing the markers) is what should trigger the
           // next sync.
+          let preMergeBackup: string | null = null;
           try {
-            await this.backupLocalVersion(currentPath);
+            preMergeBackup = await this.backupLocalVersion(currentPath);
           } catch (backupErr) {
             console.error(`Failed to create pre-merge backup for ${currentPath}:`, backupErr);
           }
           const mergedData = new TextEncoder().encode(mergeAttempt.mergedText).buffer;
+          // The backup above awaited the vault -- the user may have deleted the file meanwhile.
+          // Then that local copy is of a version the user just deleted: dropped, so only the
+          // remote version's copy (skipDeletedMidSync) is left.
+          if (preMergeBackup !== null && this.deletedMidSync(currentPath)) {
+            const backupPath = preMergeBackup;
+            try {
+              await this.writeSelfPath(backupPath, () => this.vault.adapter.remove(backupPath));
+            } catch (e: unknown) {
+              console.error(`Failed to drop the pre-merge backup ${backupPath}:`, e);
+            }
+          }
+          const removedDuringBackup = await this.checkRemovedMidSync(currentPath, plainData, calculatedHash);
+          if (removedDuringBackup !== null) return removedDuringBackup;
           await this.writeSelfPath(currentPath, () => writeBinaryByPath(this.vault, currentPath, mergedData));
+          this.lastSyncedHashStore?.setServerHash(currentPath, calculatedHash);
           new Notice(t("plugins.sync.msg-merge-conflict-markers", "Merge conflict in {{filename}} — resolve the <<<<<<< markers and save", { filename: pathUtil.basename(currentPath) }));
           const mergedFile = this.vault.getAbstractFileByPath(currentPath);
           if (this.hashCache && mergedFile instanceof TFile) {
+            // Plain hash only (no wire hash): a merged version reaches the server only by being
+            // uploaded, and that upload's ack records it as the merge base -- the base_hash a
+            // later tombstone of this file carries, so its local_hash isn't needed.
             this.hashCache.set(mergedFile, await sha256(mergedData));
           }
           handledByMerge = true;
@@ -853,8 +1001,14 @@ export class SyncClient {
             const conflictPath = await this.backupRemoteVersion(currentPath, plainData);
             new Notice(t("plugins.sync.msg-conflict-backup-created", "Conflict backup created: {{filename}}", { filename: pathUtil.basename(conflictPath) }));
           } catch (backupErr) {
+            // Not kept anywhere: the server's version isn't counted as seen (no server hash, the
+            // cursor stays put) -- still not a failure, see the return below.
             console.error(`Failed to create conflict backup for ${currentPath}:`, backupErr);
+            this.cursorBlockers.add(currentPath);
+            return true;
           }
+          // The server's version was seen (and kept as a copy) -- a later delete here must know it.
+          this.lastSyncedHashStore?.setServerHash(currentPath, calculatedHash);
           // Deliberately not a failure -- retrying would only hit this same skip forever.
           return true;
         } else {
@@ -870,15 +1024,26 @@ export class SyncClient {
       }
 
       if (!handledByMerge) {
+        const removedBeforeFinalWrite = await this.checkRemovedMidSync(currentPath, plainData, calculatedHash);
+        if (removedBeforeFinalWrite !== null) return removedBeforeFinalWrite;
+      }
+
+      if (!handledByMerge) {
         // mtime is set here, atomically, via Obsidian's own write options -- works the same
         // way on desktop and mobile, and TFile.stat reflects it immediately afterward.
         await this.writeSelfPath(currentPath, () => writeBinaryByPath(this.vault, currentPath, plainData, currentMtime));
+        this.adoptedServerPaths.add(currentPath);
 
         // Seeds the same cache Publish's diff scan reads from, so a file that just arrived via
         // regular sync doesn't get re-read and re-hashed the next time Publish checks it.
         if (this.hashCache) {
           const written = this.vault.getAbstractFileByPath(currentPath);
-          if (written instanceof TFile) this.hashCache.set(written, plainHashForCache);
+          // Under E2EE with the wire hash too (the server's hash of this version, made with the
+          // current key): a later delete of the file names exactly this version (local_hash).
+          const fpNow = await this.currentKeyFingerprint();
+          if (written instanceof TFile) {
+            this.hashCache.set(written, plainHashForCache, fpNow ? { hash: calculatedHash, size: file.data.byteLength, keyFingerprint: fpNow } : undefined);
+          }
         }
 
         // Only recorded as "confirmed in sync with server" when the server's own content was
@@ -890,7 +1055,9 @@ export class SyncClient {
         this.lastSyncedHashStore?.set(currentPath, serverMerged ? plainHashForCache : calculatedHash, currentMtime);
       }
 
-      if (this.deletedFiles[currentPath]) {
+      // Only the tombstone this Delta sent (the server's newer version won over it) -- one the user
+      // set since is theirs to keep.
+      if (this.deletedFiles[currentPath] !== undefined && this.deletedFiles[currentPath] === this.sentTombstones.get(currentPath)) {
         delete this.deletedFiles[currentPath];
       }
 
@@ -906,24 +1073,149 @@ export class SyncClient {
   // was extracted.
   private async applyServerDeletion(metaPath: string): Promise<boolean> {
     let deleted = false;
+    let deleteFailed = false;
+    let folderDeleted = false;
     try {
       const file = this.vault.getAbstractFileByPath(metaPath);
-      if (file) {
+      if (file instanceof TFolder && file.children.length > 0) {
+        // Never trash a folder along with files still in it: each file is deleted, or not, by its
+        // own tombstone. (pumice-server tracks files only, so this is just a safety net.)
+        this.onLog?.("debug", `Not trashing non-empty folder ${metaPath} on a server deletion`);
+      } else if (file) {
+        // A file, or an empty folder (see above) -- no descendants whose delete events could be
+        // mistaken for the user's. A file with edits this device never synced is backed up first:
+        // the delete was made on a version without them, and they'd be lost otherwise.
+        if (file instanceof TFile) await this.backUpUnsyncedEditsBeforeDelete(metaPath);
+        folderDeleted = file instanceof TFolder;
         await this.writeSelfPath(metaPath, () => this.fileManager.trashFile(file));
         deleted = true;
-      } else if (await this.vault.adapter.exists(metaPath)) {
-        // A file outside the vault index (.obsidian/* etc.) — deleting directly via the Adapter
-        // is the only option.
-        await this.writeSelfPath(metaPath, () => this.vault.adapter.remove(metaPath));
+      } else if (!metaPath.startsWith(`${this.vault.configDir}/`) && !hasDotSegment(metaPath) && (await this.vault.adapter.exists(metaPath))) {
+        // On disk but not in the index: another spelling of a live note on a case-insensitive
+        // disk (not this file -- skipped), or not indexed yet (not applied: the cursor stays put
+        // and the merge base stays, so this deletion comes up again).
+        // Compared the way such a disk does: case-insensitively, and across Unicode normal forms
+        // (a macOS path can be indexed as NFD while the server has NFC).
+        const fold = (p: string): string => p.normalize("NFC").toLowerCase();
+        const key = fold(metaPath);
+        const nfc = metaPath.normalize("NFC");
+        // The same name in another Unicode normal form is this very note: deleted as such.
+        const sameNote = this.vault.getFiles().find((f) => f.path !== metaPath && f.path.normalize("NFC") === nfc);
+        const variant = !sameNote && this.vault.getFiles().some((f) => f.path !== metaPath && fold(f.path) === key);
+        if (sameNote) {
+          await this.backUpUnsyncedEditsBeforeDelete(sameNote.path);
+          await this.writeSelfPath(sameNote.path, () => this.fileManager.trashFile(sameNote));
+          // Its records are keyed by the local spelling: dropped too (a later, unrelated note
+          // there must not inherit them).
+          this.lastSyncedHashStore?.delete(sameNote.path);
+          this.hashCache?.delete(sameNote.path);
+          deleted = true;
+        } else if (!variant && !this.vaultIndexReady) {
+          // Not indexed yet (startup): not applied -- the cursor stays put, the merge base stays.
+          this.cursorBlockers.add(metaPath);
+          deleteFailed = true;
+        } else if (!variant) {
+          // Indexed vault, and still not in it: a file Obsidian doesn't index. To the trash.
+          await this.writeSelfPath(metaPath, async () => {
+            if (!(await this.vault.adapter.trashSystem(metaPath))) await this.vault.adapter.trashLocal(metaPath);
+          });
+          deleted = true;
+        }
+      } else if ((metaPath.startsWith(`${this.vault.configDir}/`) || hasDotSegment(metaPath)) && (await this.vault.adapter.exists(metaPath))) {
+        // A file outside the vault index (.obsidian/*, or under any dot-folder, which Obsidian
+        // never indexes) — deleting directly via the Adapter is the only option. Only there: a note path the index doesn't have can still "exist" on
+        // a case-insensitive disk as another spelling of a live note. Unsynced edits are kept
+        // first, as for a note.
+        await this.backUpUnsyncedEditsBeforeDelete(metaPath);
+        // To the trash, like a note (fileManager.trashFile): recoverable, and a file this device
+        // knew nothing about needs no copy. The system trash, else the vault's own.
+        // A plugin's own files are its state: removed outright (not into the user's trash).
+        if (metaPath.startsWith(`${this.vault.configDir}/plugins/`)) {
+          await this.writeSelfPath(metaPath, () => this.vault.adapter.remove(metaPath));
+        } else {
+          await this.writeSelfPath(metaPath, async () => {
+            if (!(await this.vault.adapter.trashSystem(metaPath))) await this.vault.adapter.trashLocal(metaPath);
+          });
+        }
         deleted = true;
       }
     } catch (e: unknown) {
+      deleteFailed = true;
+      // Still here: this device hasn't applied that version (the deletion), so no cursor past it.
+      this.cursorBlockers.add(metaPath);
       console.error(`Failed to delete local file ${metaPath}:`, e);
     }
     if (this.deletedFiles[metaPath]) {
       delete this.deletedFiles[metaPath];
     }
+    // The server deleted this path, so drop its merge base whether or not a local copy was found
+    // -- otherwise a later, unrelated note at the same path would inherit it. Kept if the local
+    // delete failed: the file is still here.
+    if (!deleteFailed) {
+      this.lastSyncedHashStore?.delete(metaPath);
+      this.hashCache?.delete(metaPath);
+      // A folder: its descendants' delete events are self-writes (ignored by main.ts), so their
+      // merge bases are dropped here.
+      if (folderDeleted) {
+        this.lastSyncedHashStore?.deletePrefix(`${metaPath}/`);
+        this.hashCache?.deletePrefix(`${metaPath}/`);
+      }
+    }
     return deleted;
+  }
+
+  private async backUpUnsyncedEditsBeforeDelete(path: string): Promise<void> {
+    try {
+      const local = await readBinaryByPath(this.vault, path);
+      // With its path: a server-merged file is never encrypted, so its hash is the plain one.
+      const { hash } = await this.getFileMetadataFromBuffer(local, path);
+      // Only hashes written under the current encryption key compare with this one: one from
+      // before E2EE was turned on, or under another password, says nothing either way.
+      const fp = await this.currentKeyFingerprint();
+      const entry = await this.lastSyncedHashStore?.getEntry(path);
+      const sameKey = (f: string | undefined): boolean => f === undefined || f === fp;
+      let base = entry?.hash && sameKey(entry.fp) ? entry.hash : null;
+      const seen = entry?.serverHash && sameKey(entry.serverFp) ? entry.serverHash : null;
+      // A version this device synced or saw on the server: nothing to lose.
+      if (hash === base || hash === seen) return;
+      // Trusted only as a version of this vault (its server history): one imported from the
+      // pre-0.0.39 shared store can be another vault's. If the history can't be read, kept.
+      if (base) {
+        try {
+          const history = await this.getFileHistory(path);
+          if (Array.isArray(history) && !history.some((h) => h.content_hash === base)) base = null;
+        } catch {
+          /* kept */
+        }
+      }
+      // Nothing known about it under this key (never synced here, its record lost, or made under
+      // another key): no copy -- the trash keeps the file, and a copy would sync out to every
+      // device. Unless the vault deletes permanently ("Deleted files" setting): then it's a note
+      // trashFile wouldn't keep -- copied. (Adapter-only files go to the trash regardless.)
+      if (!base && !seen) {
+        const trashOption = (this.vault as unknown as { getConfig?: (k: string) => unknown }).getConfig?.("trashOption");
+        const viaFileManager = this.vault.getAbstractFileByPath(path) instanceof TFile;
+        if (!(viaFileManager && trashOption === "none")) return;
+        // Permanent delete: still no copy if the local file is a version the server already has
+        // at this path (it was in sync -- e.g. synced before merge bases were recorded). The
+        // history holds the wire hash, as `hash` is. If the history can't be read, copied.
+        try {
+          const history = await this.getFileHistory(path);
+          if (Array.isArray(history) && history.some((h) => !h.deleted && h.content_hash === hash)) return;
+        } catch {
+          /* copied */
+        }
+      }
+      // A config-dir file's copy goes to the vault root: in the config dir it would keep a removed
+      // plugin's folder alive and sync into every device's config. A plugin's own files are its
+      // state, not the user's writing: no copy.
+      const configPrefix = `${this.vault.configDir}/`;
+      if (path.startsWith(`${configPrefix}plugins/`)) return;
+      const target = path.startsWith(configPrefix) ? path.slice(configPrefix.length).replace(/\//g, " - ") : path;
+      const conflictPath = await this.backupLocalVersion(path, target);
+      new Notice(t("plugins.sync.msg-conflict-backup-created", "Conflict backup created: {{filename}}", { filename: pathUtil.basename(conflictPath) }));
+    } catch (e: unknown) {
+      console.error(`Failed to back up local edits of ${path} before a server deletion:`, e);
+    }
   }
 
   // 2026-08 push-metadata fidelity follow-up (see #11_websocket_동기화_프로토콜_설계.md and
@@ -933,7 +1225,13 @@ export class SyncClient {
   // caller, main.ts, is responsible for not overlapping this with a full sync() call on shared
   // mutable state like deletedFiles/hashCache -- see main.ts's isSyncing guard).
   public async applyPushedFileChange(file: RemoteFileMetaWire): Promise<void> {
-    if (this.isDisabledByOption(file.path)) return;
+    this.inFullSync = false;
+    this.skippedDownloadPaths = new Set();
+    this.sentTombstones = new Map();
+    // An ignored path is never synced, pushed or not (a full sync skips it the same way); nor is one
+    // whose sync option is off.
+    if (this.isIgnored(file.path) || this.isDisabledByOption(file.path)) return;
+    if (this.lastSyncedHashStore) this.lastSyncedHashStore.keyFingerprint = await this.currentKeyFingerprint();
     if (file.is_deleted) {
       await this.applyServerDeletion(file.path);
       return;
@@ -943,6 +1241,14 @@ export class SyncClient {
 
   private async internalSync(): Promise<SyncResult> {
     const vaultId = this.vault.getName();
+    // The tombstones as the scan starts: one added or re-stamped after this was made while the
+    // scan ran (see the snapshot) -- told apart by value, not by the clock (which can step back).
+    const tombstonesAtScanStart = new Map(Object.entries(this.deletedFiles));
+    const keyFingerprint0 = await this.currentKeyFingerprint();
+    if (this.lastSyncedHashStore) this.lastSyncedHashStore.keyFingerprint = keyFingerprint0;
+    // This attempt's own: nothing an earlier (failed) attempt left may leak into main.ts.
+    this.failedDownloadPaths = new Set();
+    this.cursorBlockers = new Set();
 
     // 1. Scan local file metadata. Reading and hashing every file one at a time (as this used to
     // do unconditionally) is what made regular sync so much slower than it needed to be on any
@@ -1040,6 +1346,7 @@ export class SyncClient {
       size_bytes: number;
       content_hash: string;
       is_deleted: boolean;
+      base_hash?: string;
     }
     const localFilesMeta: LocalFileMeta[] = scanResults.map((r) => ({
       path: r.file.path,
@@ -1091,6 +1398,7 @@ export class SyncClient {
     // bookmarks.json above, outside the vault index and unreachable via the Vault API, so this
     // walks it directly through the Adapter. See #7_플러그인_동기화_구현_계획.md.
     let rawPluginPaths: string[] = [];
+    const scannedConfigVersions: Record<string, TombstoneVersion> = {};
     if (this.settings.syncPlugins) {
       const pluginsRoot = `${this.vault.configDir}/plugins`;
 
@@ -1124,6 +1432,9 @@ export class SyncClient {
           const arrayBuffer = await this.vault.adapter.readBinary(path);
           const { size, hash, buffer } = await this.getFileMetadataFromBuffer(arrayBuffer, path);
           maybeCacheWireBuffer(path, buffer, hash, stat.mtime);
+          scannedConfigVersions[path] = keyFingerprint
+            ? { mtime: stat.mtime, size: stat.size, hash: "", wireHash: hash, wireSize: size, keyFingerprint }
+            : { mtime: stat.mtime, size: stat.size, hash };
           localFilesMeta.push({
             path,
             modified_at_ms: await this.reportedMtime(path, hash, stat.mtime, arrayBuffer),
@@ -1142,33 +1453,103 @@ export class SyncClient {
       // (the tombstone loop right below, and the send/receive handling further down) needs no
       // changes to pick these up.
       for (const removedPath of detectRemovedPluginPaths(rawPluginPaths, this.lastKnownPluginPaths, (p) => this.isIgnored(p))) {
-        this.deletedFiles[removedPath] = Date.now();
+        const stamp = Date.now();
+        this.deletedFiles[removedPath] = stamp;
+        // Its version as of the last scan: the one this device had.
+        const last = this.configScanVersions[removedPath];
+        if (last) this.tombstoneVersions[removedPath] = { ...last, stamp };
+        else delete this.tombstoneVersions[removedPath];
       }
     }
 
-    // Add client-side deletion history (tombstones)
-    for (const [delPath, delTime] of Object.entries(this.deletedFiles)) {
-      if (this.isIgnored(delPath)) {
-        continue;
+    // Add client-side deletion history (tombstones). Each carries base_hash: the server version
+    // this device last had there (its merge base, or a server hash it saw but didn't adopt), ""
+    // if unknown -- the server deletes only that version, or anything this device had synced as
+    // of syncedChangeId, and sends back (as a conflict) any version this device never had.
+    // Snapshot of the tombstones as they stand now -- taken BEFORE any await: the vault's
+    // "delete"/"rename" handlers in main.ts keep writing to this same deletedFiles object, and a
+    // tombstone added during the read below (or the Delta) isn't sent, so 3-1 must not clear it
+    // as if the server had confirmed it.
+    // main.ts makes no tombstone for an ignored path. One made before the path was ignored is
+    // kept as it is (with its recorded version): not sent and not cleared below, so the user's
+    // delete still applies once the path is no longer ignored.
+    const snapshot = Object.entries(this.deletedFiles);
+    // A path both scanned as a file and tombstoned: the server reads one entry per path, so only
+    // one goes out. A tombstone from before the scan means the file was re-created since (where
+    // no vault event cleared it, e.g. a config-dir file): the file is what's there, the tombstone
+    // goes. One stamped during the scan means it was deleted after being read: the scan's entry
+    // is stale, the tombstone stands.
+    const scannedFilePaths = new Set(localFilesMeta.filter((f) => !f.is_deleted).map((f) => f.path));
+    const recreated = new Set<string>();
+    const deletedDuringScan = new Set<string>();
+    for (const [p, ts] of snapshot) {
+      if (!scannedFilePaths.has(p)) continue;
+      if (tombstonesAtScanStart.get(p) === ts) {
+        recreated.add(p);
+        delete this.deletedFiles[p];
+      } else {
+        deletedDuringScan.add(p);
       }
+    }
+    if (deletedDuringScan.size > 0) {
+      for (let i = localFilesMeta.length - 1; i >= 0; i--) {
+        if (!localFilesMeta[i].is_deleted && deletedDuringScan.has(localFilesMeta[i].path)) localFilesMeta.splice(i, 1);
+      }
+    }
+    // An ignored path's tombstone isn't sent either -- and so mustn't be cleared by 3-1 as if the
+    // server had confirmed it (it's kept for when the path is no longer ignored).
+    const sentDeletions = snapshot.filter(([p]) => !recreated.has(p) && !this.isIgnored(p));
+    this.sentTombstones = new Map(sentDeletions);
+    const tombstoneEntries = sentDeletions;
+    // Each tombstone names the versions this device had: its merge base, and the deleted version
+    // itself (local_hash, recorded when the delete happened -- see tombstoneVersions), so a
+    // missing or wrong merge base (right after the upgrade, or another vault's from the old shared
+    // store) doesn't stop the delete. The server refuses only a version this device had neither.
+    const baseHashes =
+      tombstoneEntries.length > 0 && this.lastSyncedHashStore
+        ? await this.lastSyncedHashStore.getServerHashes(tombstoneEntries.map(([p]) => p))
+        : new Map<string, string>();
+    for (const [delPath, delTime] of tombstoneEntries) {
+      // The deleted version itself, as the server stores it (the wire hash under E2EE -- only if
+      // made with the current key).
+      const recorded = this.tombstoneVersions[delPath];
+      const v = recorded && recorded.stamp === delTime ? recorded : undefined;
+      const localHash = v ? (keyFingerprint0 ? (v.keyFingerprint === keyFingerprint0 ? v.wireHash : undefined) : v.hash) : undefined;
       localFilesMeta.push({
         path: delPath,
         modified_at_ms: delTime,
         size_bytes: 0,
         content_hash: "",
         is_deleted: true,
+        base_hash: baseHashes.get(delPath) ?? "",
+        ...(localHash ? { local_hash: localHash } : {}),
       });
     }
 
     // 2. Send the delta comparison request
-    const deltaRes = await this.transport.delta(vaultId, localFilesMeta);
+    const deltaRes = await this.transport.delta(vaultId, localFilesMeta, {
+      syncedChangeId: this.syncedChangeId,
+      ...(this.syncedChangeStamp !== undefined ? { syncedChangeStamp: this.syncedChangeStamp } : {}),
+    });
 
     let uploadCount = 0;
     let downloadCount = 0;
+    this.skippedDownloadPaths = new Set();
+    this.inFullSync = true;
+    this.uploadedHashByPath = new Map();
     let deleteCount = 0;
 
+    // Every conflict the server reports is collected as a refused delete (shown as "restored"): the
+    // server reports one only for a tombstone whose base_hash or local_hash is a version in that
+    // path's history -- this device had a version there, and it has changed since. A refused
+    // tombstone for a path this device never had a version of (a fresh note renamed away while
+    // another device has its own file there) isn't reported; its server file just downloads.
+    for (const p of deltaRes.conflicts ?? []) this.rejectedDeletions.add(p);
     let needUploadList = deltaRes.needUpload.filter((p) => !this.isDisabledByOption(p));
-    let needDownloadList = deltaRes.needDownload.filter((f) => !this.isDisabledByOption(f.path));
+    // An ignored path is never written or deleted here, whatever the server lists (it has one
+    // from before it was ignored, or from another device -- e.g. this plugin's own data.json);
+    // nor one whose sync option is off.
+    let needDownloadList = deltaRes.needDownload.filter((f) => !this.isIgnored(f.path) && !this.isDisabledByOption(f.path));
 
     // A server-merged file with unsynced local edits must be uploaded (the server merges it with
     // its newer version) before it is downloaded -- downloading first would discard the edits.
@@ -1184,19 +1565,57 @@ export class SyncClient {
     }
 
     // 3-1. Reconcile locally-deleted files against the server response and clean up local state
-    const sentDeletions = Object.keys(this.deletedFiles);
     const downloadPaths = new Set(needDownloadList.map((f) => f.path));
-    for (const delPath of sentDeletions) {
+    for (const [delPath, sentTime] of sentDeletions) {
+      const current = this.deletedFiles[delPath];
+      if (current === undefined) {
+        // Re-created mid-sync: the server still applied the delete, so the deleted note's merge
+        // base goes (the new note gets its own on upload).
+        if (!downloadPaths.has(delPath)) {
+          this.lastSyncedHashStore?.delete(delPath);
+          this.hashCache?.delete(delPath);
+        }
+        continue;
+      }
+      // Unchanged since it was sent -- a newer timestamp means it was deleted again mid-sync and
+      // still has to go out with the next Delta.
+      if (current !== sentTime) continue;
       if (!downloadPaths.has(delPath)) {
         delete this.deletedFiles[delPath];
+        // Only now, with the delete confirmed: until then an undo/restore keeps its merge base.
+        this.lastSyncedHashStore?.delete(delPath);
+        this.hashCache?.delete(delPath);
         deleteCount++;
       }
     }
 
     // 3-2. Apply server-side deletions locally (downloading tombstones)
-    const filesToDelete = needDownloadList.filter((f) => f.is_deleted);
+    // Deepest paths first: a folder whose files this same Delta deletes is empty by the time its
+    // own deletion comes up (applyServerDeletion only removes an empty folder).
+    const filesToDelete = needDownloadList.filter((f) => f.is_deleted).sort((a, b) => b.path.split("/").length - a.path.split("/").length);
     for (const fileMeta of filesToDelete) {
       if (await this.applyServerDeletion(fileMeta.path)) deleteCount++;
+    }
+
+    // After 3-2, so "reconciled" also means the server's deletions were applied (a queued deletion
+    // push is then safely dropped).
+    this.deltaCompleted = true;
+
+    // Backfill merge bases: a scanned file the Delta neither uploads nor downloads has the very
+    // content the server has -- record that as its base if it has none yet (a file synced before
+    // bases were recorded, or whose store was lost). One batched read; after the first sync it
+    // writes nothing.
+    if (this.lastSyncedHashStore) {
+      const differing = new Set([...deltaRes.needUpload, ...deltaRes.needDownload.map((f) => f.path)]);
+      const inSync = localFilesMeta.filter((f) => !f.is_deleted && f.content_hash && !differing.has(f.path));
+      if (inSync.length > 0) {
+        // The merge base itself -- a record holding only a server hash (client-wins) still needs
+        // one. In sync, the base is that hash: a different one is stale (e.g. another vault's,
+        // imported from the pre-0.0.39 shared store) and is corrected.
+        const known = await this.lastSyncedHashStore.getMany(inSync.map((f) => f.path));
+        const missing = inSync.filter((f) => known.get(f.path) !== f.content_hash).map((f): [string, string] => [f.path, f.content_hash]);
+        this.lastSyncedHashStore.setMany(missing);
+      }
     }
 
     // 4 & 5. UploadFiles and DownloadFiles run concurrently, not sequentially -- a path is only
@@ -1207,9 +1626,12 @@ export class SyncClient {
     // download, is retried a couple more times *within this same sync call* before being given up
     // on -- previously a single per-file failure was only logged and silently dropped, so it took
     // a whole separate manual sync (a fresh Delta) to pick it back up).
-    const sizeByPath = new Map(localFilesMeta.map((f) => [f.path, f.size_bytes]));
-    const hashByPath = new Map(localFilesMeta.map((f) => [f.path, f.content_hash]));
-    const mtimeByPath = new Map(localFilesMeta.map((f) => [f.path, f.modified_at_ms]));
+    // Files only: a re-created-after-delete path is in localFilesMeta twice (its tombstone too), and
+    // the tombstone's empty hash must not win.
+    const liveFilesMeta = localFilesMeta.filter((f) => !f.is_deleted);
+    const sizeByPath = new Map(liveFilesMeta.map((f) => [f.path, f.size_bytes]));
+    const hashByPath = new Map(liveFilesMeta.map((f) => [f.path, f.content_hash]));
+    const mtimeByPath = new Map(liveFilesMeta.map((f) => [f.path, f.modified_at_ms]));
     const filesToDownload = needDownloadList.filter((f) => !f.is_deleted);
     const downloadSizeByPath = new Map(filesToDownload.map((f) => [f.path, f.size_bytes]));
 
@@ -1229,12 +1651,17 @@ export class SyncClient {
           const ackPath = ack.path;
           if (ack.ok) {
             uploadCount++;
-            if (this.deletedFiles[ackPath]) {
+            const tombstone = this.deletedFiles[ackPath];
+            // Deleted/renamed locally while this upload was in flight (main.ts's handlers write the
+            // same deletedFiles): the tombstone stays, so the next Delta removes the copy just
+            // uploaded -- the merge base recorded below is what lets the server see it's this
+            // device's own version.
+            if (tombstone !== undefined && tombstone === this.sentTombstones.get(ackPath)) {
               delete this.deletedFiles[ackPath];
             }
             // Records this path as confirmed in sync (the "base" a future 3-way merge diffs
             // against) -- server now has exactly the content whose hash this is.
-            const uploadedHash = hashByPath.get(ackPath);
+            const uploadedHash = this.uploadedHashByPath.get(ackPath) ?? hashByPath.get(ackPath);
             if (uploadedHash) this.lastSyncedHashStore?.set(ackPath, uploadedHash, mtimeByPath.get(ackPath));
           } else {
             console.error(`Upload failed for ${ackPath}: ${ack.error}`);
@@ -1301,6 +1728,7 @@ export class SyncClient {
     };
 
     const [failedUploadPaths, failedDownloadPaths] = await Promise.all([runUploads(), runDownloads()]);
+    this.failedDownloadPaths = new Set(failedDownloadPaths);
 
     // 6. Persist the updated deletion-history state
     await this.updateDeletedFiles(this.deletedFiles);
@@ -1313,12 +1741,24 @@ export class SyncClient {
     // than silently resetting it.
     if (this.settings.syncPlugins) {
       this.lastKnownPluginPaths = buildPluginSnapshot(rawPluginPaths, Date.now());
+      this.configScanVersions = scannedConfigVersions;
       await this.updateLastKnownPluginPaths?.(this.lastKnownPluginPaths);
     }
 
+    this.inFullSync = false;
+    this.sentTombstones = new Map();
+    // Everything this Delta asked for was applied -- every download, and every upload (a failed
+    // upload left the server's version there unseen: this device skipped it as older) -- so this
+    // device has now seen every server version up to that change id.
+    if (this.failedDownloadPaths.size === 0 && failedUploadPaths.length === 0 && this.cursorBlockers.size === 0 && deltaRes.latestChangeId !== undefined) {
+      this.newSyncedChangeId = deltaRes.latestChangeId;
+      this.newSyncedChangeStamp = deltaRes.latestChangeStamp;
+    }
     return {
       uploaded: uploadCount,
-      downloaded: downloadCount,
+      // Only skips in downloads that were finally accepted -- a path whose batch failed for good was
+      // never counted, so subtracting it would undercount (even below zero).
+      downloaded: downloadCount - [...this.skippedDownloadPaths].filter((p) => !this.failedDownloadPaths.has(p)).length,
       deleted: deleteCount,
       failed: failedUploadPaths.length + failedDownloadPaths.length,
       updatedPluginIds: derivePluginIdsFromPaths(

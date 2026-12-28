@@ -1,8 +1,9 @@
-import { CapacitorAdapter, DataAdapter, FileSystemAdapter, Plugin, Notice, FileView, TFile, TFolder, setIcon, setTooltip } from "obsidian";
+import { CapacitorAdapter, DataAdapter, FileSystemAdapter, Plugin, Notice, FileView, TAbstractFile, TFile, WorkspaceLeaf, TFolder, setIcon, setTooltip } from "obsidian";
 import { SyncSettingTab } from "./settingsTab";
 import { getDefaultSettings, type SyncPluginSettings } from "./settings";
 import { loadToken, hasToken, saveToken, loadE2eePassword, saveE2eePassword } from "./tokenStore";
 import { SyncClient, type SyncProgressPhase } from "./syncClient";
+import { isIgnoredPath } from "./ignoreRule";
 import { WsSyncTransport, WsTransportError, HEARTBEAT_CHECK_INTERVAL_MS, type PushedFileChangeMeta } from "./wsTransport";
 import { WsSyncTransportAdapter } from "./wsSyncTransportAdapter";
 import type { SyncTransport } from "./syncTransport";
@@ -11,8 +12,10 @@ import { SharedSitePickerModal } from "./sharedSitePickerModal";
 import { isPublishSupportedFile } from "./publishEligibility";
 import { SyncHistoryModal } from "./syncHistoryModal";
 import { LocalSnapshotStore } from "./localSnapshotStore";
-import { ContentHashCache } from "./contentHashCache";
+import { ContentHashCache, type CachedHash } from "./contentHashCache";
+import type { TombstoneVersion } from "./syncClient";
 import { LastSyncedHashStore } from "./lastSyncedHashStore";
+import { decideAfterFullSync, pruneCoveredPushes } from "./pushQueuePolicy";
 import { SyncDiagnosticsLog } from "./syncDiagnosticsLog";
 import { SyncDiagnosticsModal } from "./syncDiagnosticsModal";
 import { t } from "./i18n";
@@ -35,6 +38,14 @@ interface PersistedPluginData {
   deletedFiles?: Record<string, number>;
   lastKnownPluginPaths?: Record<string, number>;
   lastKnownChangeId?: number;
+  syncedChangeId?: number;
+  syncedChangeStamp?: number;
+  legacyMergeBasesImported?: boolean;
+  cursorScope?: string;
+  legacyHashCacheRetired?: boolean;
+  configScanVersions?: Record<string, TombstoneVersion>;
+  tombstoneVersions?: Record<string, TombstoneVersion>;
+  storeId?: string;
 }
 
 // The "Vault Sync" ribbon button has no core equivalent, so there's no core translation key for
@@ -56,21 +67,8 @@ function getAdapterFullPath(adapter: DataAdapter, normalizedPath: string | undef
   throw new Error(t("settings.error-unsupported-platform", "Unsupported platform."));
 }
 
-// Slash-based path utilities
-const pathUtil = {
-  join(...parts: string[]): string {
-    return parts.map(p => p.trim().replace(/^\/+|\/+$/g, "")).filter(p => p.length > 0).join("/");
-  },
-  basename(filePath: string, ext?: string): string {
-    const parts = filePath.split("/");
-    let base = parts.pop() || "";
-    if (ext && base.endsWith(ext)) {
-      base = base.substring(0, base.length - ext.length);
-    }
-    return base;
-  }
-};
-
+// Delay before the catch-up sync that replaces dropped pushes (see scheduleDeferredSync).
+const DEFERRED_SYNC_DELAY_MS = 3000;
 
 export default class SyncPlugin extends Plugin {
   declare settings: SyncPluginSettings;
@@ -133,6 +131,41 @@ export default class SyncPlugin extends Plugin {
   // by path (a newer push for the same path replaces the older one). Applied one at a time by
   // drainPendingPushes() once the current work finishes.
   private pendingPushes = new Map<string, PushedFileChangeMeta>();
+  // Follow-up full syncs run back to back because pushes kept arriving -- capped by
+  // decideAfterFullSync() (see pushQueuePolicy.ts) so they can't chain forever.
+  private pushFollowUpSyncsInARow = 0;
+  // The server change id as of this device's last full sync that applied everything -- sent with
+  // every Delta, so the server deletes only versions this device has seen (see SyncClient's
+  // conditional deletes). Persisted.
+  syncedChangeId = 0;
+  syncedChangeStamp: number | undefined;
+  // Whether the merge bases of the old, vault-shared store (pre-0.0.39) were imported -- once.
+  private legacyMergeBasesImported = false;
+  private legacyMergeBasesImport: Promise<void> | null = null;
+  // The store didn't open this session: not tried again until a restart.
+  private legacyImportUnavailable = false;
+  // Consecutive -2 (couldn't read the old store) this session: given up after 3.
+  private legacyImportFailures = 0;
+  private pendingVersionLookups = new Set<Promise<void>>();
+  // How long a sync waits for them: a lookup that never settles mustn't hold syncing up.
+  private versionLookupTimeoutMs = 5000;
+  // What syncedChangeId covers (server, vault, what's synced) -- see cursorScopeNow().
+  private cursorScope = "";
+  private legacyHashCacheRetired = false;
+  private configScanVersions: Record<string, TombstoneVersion> = {};
+  // Per pending tombstone: the deleted version (see SyncClient.tombstoneVersions).
+  tombstoneVersions: Record<string, TombstoneVersion> = {};
+  // Random per-vault id naming this vault's IndexedDB stores when neither app.appId nor a vault
+  // base path is available (see storeScope). Persisted.
+  storeId = "";
+  // The catch-up sync scheduled once the push follow-up cap is hit (see pushQueuePolicy.ts) --
+  // its own timer, not the debounce: local edits re-arm the debounce on every keystroke, which
+  // would keep postponing the remote changes those dropped pushes carried.
+  private deferredSyncTimer: number | null = null;
+  // Pushes set aside when the follow-up cap was hit -- not replayed live (they may be stale), but
+  // handed to the deferred sync, which drops them once its Delta reconciles or replays them if it
+  // fails before that.
+  private parkedPushes = new Map<string, PushedFileChangeMeta>();
   // Set once in onunload() so an in-flight runLiveUpdateLoop() notices (between reads/retries)
   // and stops re-looping, instead of holding the plugin process open forever.
   private unloading = false;
@@ -216,12 +249,12 @@ export default class SyncPlugin extends Plugin {
     // Lets the Publish diff scan skip re-hashing files whose content hasn't changed since the last
     // scan (see contentHashCache.ts) — important once a vault has more than a few hundred files.
     this.contentHashCache = new ContentHashCache();
-    await this.contentHashCache.init();
+    await this.contentHashCache.init(this.storeScope());
 
     // Tracks the last content hash both this device and the server agreed on per path -- the
     // "base" version the always-on 3-way text merge diffs local/remote changes against.
     this.lastSyncedHashStore = new LastSyncedHashStore();
-    await this.lastSyncedHashStore.init();
+    await this.lastSyncedHashStore.init(this.storeScope());
 
     this.registerEvent(
       this.app.vault.on("modify", (file) => {
@@ -328,9 +361,7 @@ export default class SyncPlugin extends Plugin {
           this.closeLeavesShowing(file.path);
           return;
         }
-        this.deletedFiles[file.path] = Date.now();
-        void this.savePluginData();
-        this.triggerDebouncedSync();
+        this.handleLocalDelete(file);
       })
     );
 
@@ -340,7 +371,7 @@ export default class SyncPlugin extends Plugin {
           this.logDebug(`Ignoring self-triggered "rename" event for ${oldPath} -> ${file.path} (sync is applying this itself)`);
           return;
         }
-        void this.handleLocalRename(file.path, oldPath);
+        this.handleLocalRename(file.path, oldPath, file);
       })
     );
 
@@ -352,9 +383,7 @@ export default class SyncPlugin extends Plugin {
           this.logDebug(`Ignoring self-triggered "create" event for ${file.path} (sync is applying this itself)`);
           return;
         }
-        delete this.deletedFiles[file.path];
-        void this.savePluginData();
-        this.triggerDebouncedSync();
+        this.handleLocalCreate(file.path);
       })
     );
 
@@ -489,10 +518,7 @@ export default class SyncPlugin extends Plugin {
       // PR3 -- not previously exploitable in practice since a live push landing in that exact
       // window was rare, but the catch-up burst makes it routine).
       ws.onChangePush((file) => void this.applyPushedChange(file));
-      ws.onReady((payload) => {
-        this.lastKnownChangeId = payload.latestChangeId;
-        void this.savePluginData();
-      });
+      ws.onReady((payload) => this.handleTransportReady(payload.latestChangeId));
       // Per-connection locals, not the shared fields: a late onClose from an OLDER socket (e.g.
       // one torn down by disconnectTransport()) must not clear the heartbeat timer or resolve the
       // closed-promise that now belong to a newer connection -- that left the new connection with
@@ -581,7 +607,7 @@ export default class SyncPlugin extends Plugin {
       this.app.fileManager,
       pluginDir,
       token,
-      { ...this.settings, e2eePassword: this.e2eePassword },
+      { ...this.settings, e2eePassword: this.e2eePassword, ownDataPath: `${this.manifest.dir}/data.json` },
       this.deletedFiles,
       async (deleted) => {
         this.deletedFiles = deleted;
@@ -603,10 +629,16 @@ export default class SyncPlugin extends Plugin {
 
   onunload(): void {
     this.unloading = true;
+    this.pendingPushes.clear();
+    this.parkedPushes.clear();
     this.disconnectTransport();
     if (this.debounceTimer) {
       window.clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
+    }
+    if (this.deferredSyncTimer) {
+      window.clearTimeout(this.deferredSyncTimer);
+      this.deferredSyncTimer = null;
     }
     for (const id of this.ribbonReplaceTimers) window.clearTimeout(id);
     this.ribbonReplaceTimers = [];
@@ -626,13 +658,28 @@ export default class SyncPlugin extends Plugin {
     // hash to merge against), so this is lossless there; text files actually improve (they now
     // always try to merge, where before only "merge" mode did). Cast needed since the legacy
     // strings no longer typecheck as ConflictResolution.
+    // Written once, at the end, after every field below was read -- a save part-way through
+    // would persist the fields not loaded yet as their empty defaults.
+    let needsSave = false;
     const legacyConflictResolution = this.settings.conflictResolution as string;
     if (legacyConflictResolution === "manual" || legacyConflictResolution === "merge") {
       this.settings.conflictResolution = "server-wins";
-      await this.savePluginData();
+      needsSave = true;
     }
 
     this.deletedFiles = data.deletedFiles || {};
+    this.syncedChangeId = data.syncedChangeId || 0;
+    this.syncedChangeStamp = data.syncedChangeStamp;
+    this.legacyMergeBasesImported = data.legacyMergeBasesImported === true;
+    this.cursorScope = data.cursorScope || "";
+    this.legacyHashCacheRetired = data.legacyHashCacheRetired === true;
+    this.configScanVersions = data.configScanVersions || {};
+    this.tombstoneVersions = data.tombstoneVersions || {};
+    this.storeId = data.storeId || "";
+    if (!this.storeId) {
+      this.storeId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+      needsSave = true;
+    }
     this.lastKnownPluginPaths = data.lastKnownPluginPaths || {};
     this.lastKnownChangeId = data.lastKnownChangeId || 0;
 
@@ -645,8 +692,9 @@ export default class SyncPlugin extends Plugin {
     delete settingsWithLegacyPassword.e2eePassword;
     if (legacyPassword) {
       await saveE2eePassword(this.app, legacyPassword);
-      await this.savePluginData();
+      needsSave = true;
     }
+    if (needsSave) await this.savePluginData();
     this.e2eePassword = await loadE2eePassword(this.app);
   }
 
@@ -662,6 +710,15 @@ export default class SyncPlugin extends Plugin {
     await this.saveData({
       settings: this.settings,
       deletedFiles: this.deletedFiles,
+      syncedChangeId: this.syncedChangeId,
+      syncedChangeStamp: this.syncedChangeStamp,
+      legacyMergeBasesImported: this.legacyMergeBasesImported,
+      cursorScope: this.cursorScope,
+      legacyHashCacheRetired: this.legacyHashCacheRetired,
+      configScanVersions: this.configScanVersions,
+      // Only for tombstones still pending (dropped from memory too).
+      tombstoneVersions: this.pruneTombstoneVersions(),
+      storeId: this.storeId,
       lastKnownPluginPaths: this.lastKnownPluginPaths,
       lastKnownChangeId: this.lastKnownChangeId,
     });
@@ -686,7 +743,7 @@ export default class SyncPlugin extends Plugin {
       this.app.fileManager,
       pluginDir,
       token,
-      { ...this.settings, e2eePassword: this.e2eePassword },
+      { ...this.settings, e2eePassword: this.e2eePassword, ownDataPath: `${this.manifest.dir}/data.json` },
       this.deletedFiles,
       async (deleted) => {
         this.deletedFiles = deleted;
@@ -725,15 +782,37 @@ export default class SyncPlugin extends Plugin {
       return;
     }
     this.setSyncActivity(true);
-    if (!silent) {
-      this.manualSyncGate.begin();
-      // Pushes queued before this click are covered by the full Delta below.
-      this.pendingPushes.clear();
+    // A manual sync: automatic syncs and pushes are paused until it ends (manualSyncGate).
+    if (!silent) this.manualSyncGate.begin();
+    // Pushes queued before this point are covered by this sync's own Delta, which reconciles
+    // against the current local and server state -- replaying them afterwards would act on stale
+    // events (e.g. trash a note the user re-created at a pushed-deleted path in the meantime).
+    // Only dropped once the sync actually succeeds (see the finally block below): a failed sync
+    // covered nothing, so they must still be applied.
+    // Parked pushes rejoin the queue for this sync to cover (or replay, if it fails before its
+    // Delta); a newer push already queued for the same path wins.
+    const parkedThisSync = new Set<PushedFileChangeMeta>();
+    for (const [path, p] of this.parkedPushes) {
+      if (this.pendingPushes.has(path)) continue;
+      this.pendingPushes.set(path, p);
+      parkedThisSync.add(p);
     }
+    this.parkedPushes.clear();
+    const coveredPushes = new Map(this.pendingPushes);
     // Whether this attempt should count toward lastSyncFailed once activity turns back off --
     // defaults to false so an early return before a real attempt (e.g. no token configured yet)
     // doesn't count as a failure; set for real inside the actual sync attempt below.
     let failed = false;
+    // Set once client.sync() returns (see pushQueuePolicy.ts's `reconciled`), independent of
+    // `failed`: a partial per-file failure still means the Delta reconciled every other path.
+    let reconciled = false;
+    let syncClient: SyncClient | null = null;
+    let syncReturned = false;
+    // A sync starting now covers whatever the deferred catch-up sync was scheduled for.
+    if (this.deferredSyncTimer !== null) {
+      window.clearTimeout(this.deferredSyncTimer);
+      this.deferredSyncTimer = null;
+    }
     try {
       const token = await this.getToken();
       if (!token) {
@@ -759,7 +838,7 @@ export default class SyncPlugin extends Plugin {
           this.app.fileManager,
           pluginDir,
           token,
-          { ...this.settings, e2eePassword: this.e2eePassword },
+          { ...this.settings, e2eePassword: this.e2eePassword, ownDataPath: `${this.manifest.dir}/data.json` },
           this.deletedFiles,
           async (deleted) => {
             this.deletedFiles = deleted;
@@ -783,7 +862,40 @@ export default class SyncPlugin extends Plugin {
           }
         );
 
+        await this.importLegacyMergeBasesOnce();
+        // Bounded: a lookup that never settles can't hold the sync up. The timer is cleared as
+        // soon as the race settles, so no sync leaves one running.
+        let lookupTimer: number | undefined;
+        try {
+          await Promise.race([
+            Promise.all([...this.pendingVersionLookups]),
+            new Promise<void>((resolve) => {
+              lookupTimer = window.setTimeout(resolve, this.versionLookupTimeoutMs);
+            }),
+          ]);
+        } finally {
+          if (lookupTimer !== undefined) window.clearTimeout(lookupTimer);
+        }
+        // The cursor means "saw every version up to N" of one server's vault, for the paths this
+        // device syncs: when any of that changes (another server or vault, a path un-ignored,
+        // plugin sync turned on), it starts over.
+        const scope = this.cursorScopeNow();
+        if (scope !== this.cursorScope) {
+          this.syncedChangeId = 0;
+          this.syncedChangeStamp = undefined;
+          this.cursorScope = scope;
+          await this.savePluginData();
+        }
+        client.syncedChangeId = this.syncedChangeId;
+        client.tombstoneVersions = this.tombstoneVersions;
+        client.configScanVersions = this.configScanVersions;
+        client.vaultIndexReady = this.app.workspace.layoutReady;
+        client.syncedChangeStamp = this.syncedChangeStamp;
+        // Only now: a failure before this point never has afterDelta adopt the client's defaults.
+        syncClient = client;
         const result = await client.sync();
+        reconciled = true;
+        syncReturned = true;
         failed = result.failed > 0;
         progressNotice?.hide();
         if (!silent) {
@@ -811,14 +923,69 @@ export default class SyncPlugin extends Plugin {
       }
     } finally {
       if (!silent) this.manualSyncGate.end();
+      // A throw after the Delta came back still reconciled everything that Delta covered.
+      if (syncClient?.deltaCompleted) reconciled = true;
+      if (syncClient && !this.unloading) void this.afterDelta(syncClient);
       this.setSyncActivity(false, failed);
-      if (this.syncQueuedSilent !== null) {
-        const queuedSilent = this.syncQueuedSilent;
-        this.syncQueuedSilent = null;
-        this.logDebug("Running the sync that was queued while the previous one was in progress");
-        void this.syncNow(queuedSilent);
-      } else {
-        this.drainPendingPushes();
+      if (!reconciled) {
+        // Parked pushes may already be stale (that's why they were parked) -- a sync that never
+        // reconciled mustn't replay them. Back to parking; the next sync that does reconcile
+        // absorbs them. (No reschedule: offline, that would just retry every few seconds.)
+        for (const p of parkedThisSync) {
+          if (this.pendingPushes.get(p.path) === p) {
+            this.pendingPushes.delete(p.path);
+            this.parkedPushes.set(p.path, p);
+          }
+        }
+      }
+      if (reconciled) {
+        // A download push the sync didn't manage to apply stays queued (downloads are never
+        // destructive -- conflicts are merged/backed up -- unlike a stale deletion push, which is
+        // still dropped). The follow-up logic below then retries it, bounded by the same cap.
+        const failedDownloads = syncClient?.failedDownloadPaths ?? new Set<string>();
+        // Parked pushes already had their retry (this deferred sync) -- not kept again, or a
+        // download that keeps failing would re-park and re-sync forever. Deliberately also when
+        // this sync threw after its Delta: keeping them then re-parks on every flaky-network
+        // failure, the same loop. Whatever they carried is picked up by the next sync anyway
+        // (the periodic safety-net sync at the latest).
+        const unapplied = (push: PushedFileChangeMeta) =>
+          !push.isDeleted && !parkedThisSync.has(push) && (!syncReturned || failedDownloads.has(push.path));
+        pruneCoveredPushes(this.pendingPushes, coveredPushes, unapplied);
+      }
+      const decision = decideAfterFullSync({
+        unloading: this.unloading,
+        queuedSync: this.syncQueuedSilent !== null,
+        reconciled,
+        pendingCount: this.pendingPushes.size,
+        followUpsInARow: this.pushFollowUpSyncsInARow,
+      });
+      this.pushFollowUpSyncsInARow = decision.followUpsInARow;
+      switch (decision.action) {
+        case "run-queued-sync": {
+          const queuedSilent = this.syncQueuedSilent ?? true;
+          this.syncQueuedSilent = null;
+          this.logDebug("Running the sync that was queued while the previous one was in progress");
+          void this.syncNow(queuedSilent);
+          break;
+        }
+        case "follow-up-sync":
+          // See pushQueuePolicy.ts: re-reads both sides instead of replaying possibly-stale pushes.
+          this.logDebug("Pushes arrived during the full sync -- running a follow-up sync instead of replaying them");
+          void this.syncNow(true);
+          break;
+        case "deferred-sync":
+          // Follow-up cap hit: don't replay possibly-stale pushes, re-sync a little later instead.
+          for (const [path, p] of this.pendingPushes) this.parkedPushes.set(path, p);
+          this.pendingPushes.clear();
+          this.logDebug("Pushes kept arriving during follow-up syncs -- deferring the next full sync");
+          this.scheduleDeferredSync();
+          break;
+        case "drain":
+          // Failed sync: nothing was reconciled, so the queued pushes are still the best information.
+          this.drainPendingPushes();
+          break;
+        case "none":
+          break;
       }
     }
   }
@@ -836,6 +1003,9 @@ export default class SyncPlugin extends Plugin {
       this.logDebug(`Manual sync in progress -- ignoring pushed change for ${file.path}`);
       return;
     }
+    if (this.unloading) return;
+    // Newer than whatever was parked for this path -- the parked one must never be replayed.
+    this.parkedPushes.delete(file.path);
     if (this.isSyncing) {
       // Never drop it: a rename arrives as two near-simultaneous pushes (new path, then the old
       // path's deletion), and the second lands while the first is still being applied. Queue it
@@ -860,7 +1030,7 @@ export default class SyncPlugin extends Plugin {
         this.app.fileManager,
         pluginDir,
         token,
-        { ...this.settings, e2eePassword: this.e2eePassword },
+        { ...this.settings, e2eePassword: this.e2eePassword, ownDataPath: `${this.manifest.dir}/data.json` },
         this.deletedFiles,
         async (deleted) => {
           this.deletedFiles = deleted;
@@ -873,6 +1043,11 @@ export default class SyncPlugin extends Plugin {
         (level, message) => this.syncDiagnosticsLog.log(level, message),
         this.lastSyncedHashStore
       );
+      client.tombstoneVersions = this.tombstoneVersions;
+      client.configScanVersions = this.configScanVersions;
+      client.vaultIndexReady = this.app.workspace.layoutReady;
+      await this.importLegacyMergeBasesOnce();
+      const tombstonesBefore = Object.keys(this.deletedFiles).join("\n");
       await client.applyPushedFileChange({
         path: file.path,
         modified_at_ms: file.modifiedAtMs,
@@ -880,6 +1055,10 @@ export default class SyncPlugin extends Plugin {
         content_hash: file.contentHash,
         is_deleted: file.isDeleted,
       });
+      if (Object.keys(this.deletedFiles).join("\n") !== tombstonesBefore) void this.savePluginData();
+      // Skipped over a pending local tombstone: the next Delta decides it (the server deletes only
+      // the version this device had, and sends back any other) -- soon, not whenever.
+      if (client.skippedDownloadCount > 0) this.scheduleDeferredSync();
     } catch (e: unknown) {
       failed = true;
       console.error(`Failed to apply pushed change for ${file.path}:`, e);
@@ -1118,7 +1297,7 @@ export default class SyncPlugin extends Plugin {
   }
 
   private drainPendingPushes(): void {
-    if (this.isSyncing) return;
+    if (this.isSyncing || this.unloading) return;
     const next = this.pendingPushes.entries().next();
     if (next.done) return;
     const [path, file] = next.value;
@@ -1130,32 +1309,270 @@ export default class SyncPlugin extends Plugin {
   // in a tab. Left alone, Obsidian keeps showing the stale note -- editing it would even recreate
   // the file and sync it right back -- so close any tab showing exactly that path.
   private closeLeavesShowing(path: string): void {
+    // Collected first and detached afterwards: detaching mutates the parent's children array
+    // while iterateAllLeaves is still walking it, which would skip the next leaf.
+    const leaves: WorkspaceLeaf[] = [];
     this.app.workspace.iterateAllLeaves((leaf) => {
-      if (leaf.view instanceof FileView && leaf.view.file?.path === path) leaf.detach();
+      if (leaf.view instanceof FileView && leaf.view.file?.path === path) leaves.push(leaf);
     });
+    for (const leaf of leaves) leaf.detach();
   }
 
   // A rename is a delete of the old path plus a create of the new one as far as the server is
-  // concerned. The old path only needs a tombstone if the server could know about it: an
-  // auto-created "Untitled/무제" note renamed before its first sync was never uploaded, so
-  // tombstoning it is pointless -- but once it HAS synced (the usual case: create, wait for the
-  // 3s debounce, then type a title), skipping the tombstone left the old "무제.md" on the server
-  // forever, to be re-downloaded or lingering on other devices while only the new name synced.
-  private async handleLocalRename(newPath: string, oldPath: string): Promise<void> {
-    const baseName = pathUtil.basename(oldPath, ".md");
-    const isUntitled = /^(Untitled|무제)(\s+\d+)?$/i.test(baseName);
-    const everSynced = (await this.lastSyncedHashStore.get(oldPath)) !== null;
-    // TEMP-DIAG(rename): remove once rename sync is confirmed working.
-    this.logDebug(`[rename-diag] rename event ${oldPath} -> ${newPath} (untitled=${isUntitled}, everSynced=${everSynced}, tombstone=${!isUntitled || everSynced}, isSyncing=${this.isSyncing})`);
-    if (!isUntitled || everSynced) {
-      this.deletedFiles[oldPath] = Date.now();
-    }
+  // concerned. Folders: Obsidian fires a "rename" for the folder and then one per descendant
+  // (checked in the 1.15 desktop adapter's rename()), and tombstoneLocalRemoval also walks the
+  // folder itself, so each file's old path is tombstoned either way.
+  private handleLocalRename(newPath: string, oldPath: string, file?: TAbstractFile): void {
     delete this.deletedFiles[newPath];
+    this.tombstoneLocalRemoval(oldPath, file, newPath);
+    void this.savePluginData();
+    this.triggerDebouncedSync();
+  }
+
+  // A user delete or rename-away of `path`. The tombstone goes out with the next Delta right away:
+  // the server deletes only the version this device had (the tombstone's base_hash, or anything
+  // it had synced as of syncedChangeId) and sends back any other version -- another device's
+  // edit, or another device's file at this path -- as a conflict (see afterDelta). The hash store
+  // isn't touched: a merge base stays until the server confirms the delete (SyncClient's 3-1), so
+  // an undo/restore before that still merges normally.
+  // Folders: pumice-server tracks files only, so a folder gets no tombstone; every file under it
+  // is tombstoned here, without relying on Obsidian firing a per-file event (newPath: a rename,
+  // whose folder object already carries the new paths).
+  private tombstoneLocalRemoval(path: string, file?: TAbstractFile, newPath?: string): void {
+    const removed: Array<[string, TFile | undefined]> = [];
+    this.collectRemoval(path, file, newPath, removed);
+    // An ignored path is never synced: no tombstone (one would wait forever, then go out the
+    // moment the path is un-ignored).
+    const ownDataPath = `${this.manifest.dir}/data.json`;
+    this.tombstone(removed.filter(([p]) => !isIgnoredPath(p, { ...this.settings, ownDataPath }, this.app.vault.configDir)));
+  }
+
+  private collectRemoval(path: string, file: TAbstractFile | undefined, newPath: string | undefined, removed: Array<[string, TFile | undefined]>): void {
+    if (file instanceof TFolder) {
+      const base = newPath ?? path;
+      const walk = (folder: TFolder): void => {
+        for (const child of folder.children) {
+          if (child instanceof TFolder) {
+            walk(child);
+            continue;
+          }
+          // Only children already under the folder's (new) path: anything else would give a
+          // garbled old path, and clear an unrelated tombstone.
+          if (!child.path.startsWith(`${base}/`)) continue;
+          if (newPath !== undefined) delete this.deletedFiles[child.path];
+          const childOld = path + child.path.slice(base.length);
+          // Always (re-)stamped: a delete made mid-sync must differ from the tombstone the
+          // running Delta sent (see SyncClient.deletedMidSync).
+          removed.push([childOld, child instanceof TFile ? child : undefined]);
+        }
+      };
+      walk(file);
+      return;
+    }
+    removed.push([path, file instanceof TFile ? file : undefined]);
+  }
+
+  // Tombstones each path, and records the deleted version with it: the hash cache's entry for
+  // exactly that file version (same path, mtime and size -- the file object still carries its
+  // stat; for a rename it's the same file at its new path), from this vault's cache or, right
+  // after the upgrade, the pre-0.0.39 shared one. Looked up together (a folder: one read) and
+  // saved once. Sent as each tombstone's local_hash.
+  private tombstone(removed: Array<[string, TFile | undefined]>): void {
+    const pending: Array<{ path: string; stamp: number; mtime: number; size: number }> = [];
+    for (const [path, file] of removed) {
+      const stamp = Date.now();
+      this.deletedFiles[path] = stamp;
+      delete this.tombstoneVersions[path];
+      if (file?.stat) pending.push({ path, stamp, mtime: file.stat.mtime, size: file.stat.size });
+    }
+    if (pending.length === 0) return;
+    const lookup = (async () => {
+      try {
+        const paths = pending.map((p) => p.path);
+        const found = await this.contentHashCache.getMany(paths);
+        const matches = (e: CachedHash | undefined, p: (typeof pending)[number]): e is CachedHash => !!e && e.mtime === p.mtime && e.size === p.size;
+        const misses = pending.filter((p) => !matches(found.get(p.path), p)).map((p) => p.path);
+        // The old shared cache only until a full sync has filled this vault's own.
+        const legacy = misses.length > 0 && !this.legacyHashCacheRetired ? await this.readLegacyHashCache(misses) : new Map<string, CachedHash>();
+        let recorded = false;
+        for (const p of pending) {
+          const entry = matches(found.get(p.path), p) ? found.get(p.path) : legacy.get(p.path);
+          // Still the same tombstone (not cleared or re-made meanwhile).
+          if (!matches(entry, p) || this.deletedFiles[p.path] !== p.stamp) continue;
+          this.tombstoneVersions[p.path] = { ...entry, stamp: p.stamp };
+          recorded = true;
+        }
+        if (recorded) await this.savePluginData();
+      } catch (e: unknown) {
+        this.logDebug(`Couldn't record deleted versions: ${errorMessage(e)}`);
+      }
+    })();
+    // A sync waits for these (see syncNow): a delete right before it still carries its version.
+    this.pendingVersionLookups.add(lookup);
+    void lookup.finally(() => this.pendingVersionLookups.delete(lookup));
+  }
+
+  private pruneTombstoneVersions(): Record<string, TombstoneVersion> {
+    for (const p of Object.keys(this.tombstoneVersions)) if (!(p in this.deletedFiles)) delete this.tombstoneVersions[p];
+    return this.tombstoneVersions;
+  }
+
+  readLegacyHashCache(paths: string[]): Promise<Map<string, CachedHash>> {
+    return ContentHashCache.readLegacy(paths);
+  }
+
+  // The stores became per-vault in 0.0.39: once, before the first sync, this vault's merge bases
+  // are copied from the old shared store -- for its own files and pending deletes only (other
+  // vaults' entries stay out). Without them, pending deletes would carry no base_hash and be
+  // refused, and files edited on both sides would lose their 3-way merge base.
+  // Before the first sync -- and before applying any push, since a catch-up push burst can arrive
+  // first. Shared by concurrent callers; tried again later if the store wasn't usable.
+  private importLegacyMergeBasesOnce(): Promise<void> {
+    if (this.legacyMergeBasesImported || this.legacyImportUnavailable) return Promise.resolve();
+    this.legacyMergeBasesImport ??= (async () => {
+      // Not before the vault is indexed: getFiles() is partial until then, and a catch-up push
+      // can arrive that early.
+      await new Promise<void>((resolve) => this.app.workspace.onLayoutReady(() => resolve()));
+      const configPrefix = `${this.app.vault.configDir}/`;
+      const paths = new Set<string>([
+        ...this.app.vault.getFiles().map((f) => f.path),
+        ...Object.keys(this.deletedFiles),
+        ...Object.keys(this.lastKnownPluginPaths),
+      ]);
+      // Config-dir files (community-plugins.json etc.) aren't in vault.getFiles() but have merge
+      // bases too.
+      // The old store held one entry per path for every vault (last writer won), so a path two
+      // vaults share can come with the other vault's base. Nothing in it tells them apart; it
+      // fails safe: an in-sync file's base is corrected by the backfill after the first Delta, and
+      // a pending delete carrying the wrong one is refused by the server (that file comes back
+      // and the user is told) -- never a delete of a version this vault didn't have.
+      // And dot-folder paths (outside the index, but files there can have merge bases too).
+      const keep = (p: string): boolean => paths.has(p) || p.startsWith(configPrefix) || p.split("/").some((seg) => seg.startsWith("."));
+      try {
+        const copied = await this.lastSyncedHashStore.importLegacy("pumice-last-synced-hash", keep);
+        if (copied === -2) {
+          this.legacyImportFailures++;
+          if (this.legacyImportFailures >= 3) {
+            this.legacyImportUnavailable = true;
+            this.logDebug("Couldn't read the pre-0.0.39 merge-base store 3 times; not trying again this session");
+          } else {
+            this.logDebug("Couldn't read the pre-0.0.39 merge-base store; trying again next sync");
+          }
+        } else if (copied < 0) {
+          this.legacyImportUnavailable = true;
+          this.logDebug("Merge-base store couldn't be opened; the pre-0.0.39 import will retry after a restart");
+        }
+        else this.logDebug(`Imported ${copied} merge base(s) from the pre-0.0.39 shared store`);
+        if (copied >= 0) {
+          this.legacyMergeBasesImported = true;
+          await this.savePluginData();
+        }
+      } catch (e: unknown) {
+        this.logDebug(`Importing pre-0.0.39 merge bases failed: ${errorMessage(e)}`);
+      } finally {
+        this.legacyMergeBasesImport = null;
+      }
+    })();
+    return this.legacyMergeBasesImport;
+  }
+
+  private cursorScopeNow(): string {
+    const synced: Record<string, unknown> = {
+      host: this.settings.serverHost,
+      port: this.settings.serverPort,
+      tls: this.settings.useTls,
+      user: this.settings.userName,
+      owner: this.settings.sharedVaultOwner,
+      vault: this.app.vault.getName(),
+    };
+    for (const [k, v] of Object.entries(this.settings)) {
+      if (k === "ignorePatterns" || (k.startsWith("sync") && typeof v === "boolean")) synced[k] = v;
+    }
+    return JSON.stringify(synced, Object.keys(synced).sort());
+  }
+
+  private async afterDelta(client: SyncClient): Promise<void> {
+    // Only from a Delta that ran: otherwise the client's are still its empty defaults.
+    if (client.deltaCompleted && client.configScanVersions !== this.configScanVersions) {
+      this.configScanVersions = client.configScanVersions;
+      void this.savePluginData();
+    }
+    // A completed Delta's scan put every current file into this vault's own hash cache.
+    if (client.deltaCompleted && !this.legacyHashCacheRetired) {
+      this.legacyHashCacheRetired = true;
+      void this.savePluginData();
+    }
+    if (client.newSyncedChangeId !== undefined && (client.newSyncedChangeId !== this.syncedChangeId || client.newSyncedChangeStamp !== this.syncedChangeStamp)) {
+      this.syncedChangeId = client.newSyncedChangeId;
+      this.syncedChangeStamp = client.newSyncedChangeStamp;
+      void this.savePluginData();
+    }
+    // Only those actually restored -- the server's version written there and still there: one
+    // whose download failed (or never ran in a retried attempt) comes up again next sync, and one
+    // the user re-created mid-sync isn't that version.
+    const restored: string[] = [];
+    for (const p of client.rejectedDeletions) {
+      if (client.failedDownloadPaths.has(p) || !client.adoptedServerPaths.has(p)) continue;
+      if (this.app.vault.getAbstractFileByPath(p) || (await this.app.vault.adapter.exists(p).catch(() => false))) restored.push(p);
+    }
+    if (restored.length > 0) {
+      const paths = restored;
+      const shown = paths.slice(0, 5).join(", ") + (paths.length > 5 ? ` (+${paths.length - 5})` : "");
+      new Notice(
+        t(
+          "plugins.sync.msg-delete-rejected",
+          "Not deleted on the server -- changed on another device since this one last synced, so that version was restored: {{paths}}",
+          { paths: shown }
+        )
+      );
+      this.syncDiagnosticsLog.log("warn", `Server refused deletes (changed elsewhere): ${paths.join(", ")}`);
+    }
+  }
+
+  // Names this vault's IndexedDB stores apart from other vaults' (the database namespace is shared
+  // by every vault open in the app). app.appId isn't in the public API but is what core itself
+  // uses for this; the vault name is the fallback.
+  private storeScope(): string {
+    const appId = (this.app as unknown as { appId?: string }).appId;
+    if (appId) return appId;
+    // Fallback: an id kept in this vault's own plugin data -- not the vault's name or path, which
+    // aren't unique (two "Notes" vaults) and change on a rename or move (the store would be lost).
+    return `store-${this.storeId}`;
+  }
+
+  private handleLocalCreate(path: string): void {
+    delete this.deletedFiles[path];
+    void this.savePluginData();
+    this.triggerDebouncedSync();
+  }
+
+  // The connection is (re)established. Pushes parked across a failed deferred sync aren't recovered
+  // by live pushes alone -- schedule the sync that absorbs them.
+  handleTransportReady(latestChangeId: number): void {
+    this.lastKnownChangeId = latestChangeId;
+    void this.savePluginData();
+    if (this.parkedPushes.size > 0) this.scheduleDeferredSync();
+  }
+
+  private scheduleDeferredSync(): void {
+    if (this.deferredSyncTimer !== null || this.unloading) return;
+    this.deferredSyncTimer = window.setTimeout(() => {
+      this.deferredSyncTimer = null;
+      if (!this.unloading) void this.syncNow(true);
+    }, DEFERRED_SYNC_DELAY_MS);
+  }
+
+  // A user-initiated delete (sync's own deletions are filtered out by the caller) -- see
+  // tombstoneLocalRemoval.
+  private handleLocalDelete(file: TAbstractFile): void {
+    this.tombstoneLocalRemoval(file.path, file);
     void this.savePluginData();
     this.triggerDebouncedSync();
   }
 
   triggerDebouncedSync(): void {
+    // Nothing may be armed after onunload() -- it couldn't be cleared any more.
+    if (this.unloading) return;
     // Guards on a token being configured at all, not a removed "autoSync" opt-in flag -- prompt
     // upload of local edits is always on now (matching real Obsidian core, see
     // startLiveUpdatesIfNeeded's own comment), this just avoids spamming a "No sync token is
@@ -1167,7 +1584,6 @@ export default class SyncPlugin extends Plugin {
     }
 
     this.debounceTimer = window.setTimeout(() => {
-      this.logDebug("[rename-diag] debounced sync firing"); // TEMP-DIAG(rename)
       void this.syncNow(true);
     }, 3000); // run after a 3-second debounce delay
   }

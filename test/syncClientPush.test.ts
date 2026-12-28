@@ -39,7 +39,7 @@ describe("SyncClient.applyPushedFileChange -- deletion", () => {
 
     await client.applyPushedFileChange({ path: ".obsidian/bookmarks.json", modified_at_ms: 0, size_bytes: 0, content_hash: "", is_deleted: true });
 
-    expect(vault.adapter.remove).toHaveBeenCalledWith(".obsidian/bookmarks.json");
+    expect(vault.adapter.trashSystem).toHaveBeenCalledWith(".obsidian/bookmarks.json");
     expect(fileManager.trashFile).not.toHaveBeenCalled();
   });
 
@@ -54,6 +54,7 @@ describe("SyncClient.applyPushedFileChange -- deletion", () => {
     ).resolves.toBeUndefined();
 
     expect(fileManager.trashFile).not.toHaveBeenCalled();
+    expect(vault.adapter.trashSystem).not.toHaveBeenCalled();
     expect(vault.adapter.remove).not.toHaveBeenCalled();
   });
 

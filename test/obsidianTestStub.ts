@@ -21,7 +21,9 @@ export class TFile extends TAbstractFile {
   extension = "";
 }
 
-export class TFolder extends TAbstractFile {}
+export class TFolder extends TAbstractFile {
+  children: TAbstractFile[] = [];
+}
 
 // Real Vault/FileManager are abstract-ish classes with dozens of members; tests build a fake
 // object shaped like the subset syncClient.ts actually calls and cast it `as unknown as Vault`
@@ -30,8 +32,13 @@ export class Vault {}
 export class FileManager {}
 
 // Real Notice pops a UI toast; a no-op stand-in is all tests need (nothing asserts on it here).
+// Messages of every Notice shown (tests read and clear this).
+export const noticeMessages: string[] = [];
+
 export class Notice {
-  constructor(_message?: string, _timeout?: number) {}
+  constructor(message?: string, _timeout?: number) {
+    if (message !== undefined) noticeMessages.push(message);
+  }
   setMessage(_message: string): void {}
   hide(): void {}
 }
@@ -50,3 +57,38 @@ export const Platform = {
   isDesktop: true,
   isMobile: false,
 };
+
+// --- Added for test/mainPlugin.test.ts, which constructs the real SyncPlugin (src/main.ts). ---
+// Only the members main.ts touches on the paths those tests drive (syncNow, applyPushedChange,
+// handleLocalRename); heavier UI modules main.ts imports are vi.mock()ed in that test instead.
+export class Plugin {
+  app: unknown;
+  manifest: unknown;
+  constructor(app: unknown, manifest: unknown) {
+    this.app = app;
+    this.manifest = manifest;
+  }
+  async loadData(): Promise<unknown> {
+    return null;
+  }
+  async saveData(_data: unknown): Promise<void> {}
+  registerEvent(_ref: unknown): void {}
+}
+
+export class FileView {
+  file: TFile | null = null;
+}
+export class WorkspaceLeaf {}
+
+export class FileSystemAdapter {
+  getFullPath(path: string): string {
+    return `/vault/${path}`;
+  }
+  async exists(_path: string): Promise<boolean> {
+    return false;
+  }
+}
+export class CapacitorAdapter extends FileSystemAdapter {}
+
+export function setIcon(_el: unknown, _icon: string): void {}
+export function setTooltip(_el: unknown, _tooltip: string, _options?: unknown): void {}

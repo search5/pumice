@@ -9,9 +9,9 @@ function fakeFile(path: string, mtime: number, size: number): TFile {
   return { path, stat: { mtime, size } } as TFile;
 }
 
-async function newCache(): Promise<ContentHashCache> {
+async function newCache(scope = "vaultA"): Promise<ContentHashCache> {
   const cache = new ContentHashCache();
-  await cache.init();
+  await cache.init(scope);
   return cache;
 }
 
@@ -181,5 +181,81 @@ describe("ContentHashCache.getWireHash with a prefetched map", () => {
 
     expect(result.wireHash).toBe("wire-hash-new");
     expect(compute).toHaveBeenCalledOnce();
+  });
+});
+
+describe("ContentHashCache.delete / deletePrefix", () => {
+  it("forgets a path, and everything under a folder", async () => {
+    const cache = await newCache();
+    cache.setMany([
+      { file: fakeFile("gone.md", 1, 1), hash: "g" },
+      { file: fakeFile("F/a.md", 1, 1), hash: "a" },
+      { file: fakeFile("F2/b.md", 1, 1), hash: "b" },
+    ]);
+    await cache.getMany(["gone.md"]); // let the write land
+    cache.delete("gone.md");
+    cache.deletePrefix("F/");
+    const left = await cache.getMany(["gone.md", "F/a.md", "F2/b.md"]);
+    expect([...left.keys()]).toEqual(["F2/b.md"]);
+  });
+});
+
+describe("ContentHashCache.deletePrefix -- keys past \\uffff", () => {
+  it("removes them too", async () => {
+    const cache = await newCache();
+    cache.setMany([{ file: fakeFile("F/\uffff\uffffodd.md", 1, 1), hash: "o" }]);
+    await cache.getMany(["F/\uffff\uffffodd.md"]);
+    cache.deletePrefix("F/");
+    expect([...(await cache.getMany(["F/\uffff\uffffodd.md"])).keys()]).toEqual([]);
+  });
+});
+
+describe("ContentHashCache -- per vault", () => {
+  it("doesn't see another vault's entries", async () => {
+    const a = await newCache("scopeA");
+    a.setMany([{ file: fakeFile("x.md", 1, 1), hash: "a" }]);
+    await a.getMany(["x.md"]);
+    const b = await newCache("scopeB");
+    expect((await b.getMany(["x.md"])).size).toBe(0);
+  });
+});
+
+describe("ContentHashCache.readLegacy -- always settles", () => {
+  it("resolves (with what it has) when its transaction is aborted", async () => {
+    await new Promise<void>((resolve) => {
+      const req = indexedDB.open("pumice-content-hash-cache", 1);
+      req.onupgradeneeded = () => req.result.createObjectStore("hashes");
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction("hashes", "readwrite");
+        tx.objectStore("hashes").put({ mtime: 1, size: 1, hash: "h" }, "a.md");
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+      };
+    });
+    const realTx = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (this: IDBDatabase, ...args: Parameters<IDBDatabase["transaction"]>) {
+      const tx = realTx.apply(this, args);
+      // Aborted before it completes; and no error event reaches its handlers.
+      const realAddOnerror = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, "onerror");
+      void realAddOnerror;
+      queueMicrotask(() => {
+        tx.onerror = null;
+        try {
+          tx.abort();
+        } catch {
+          /* already done */
+        }
+      });
+      return tx;
+    } as typeof realTx;
+    try {
+      const settled = await Promise.race([ContentHashCache.readLegacy(["a.md"]).then(() => "settled"), new Promise((r) => setTimeout(() => r("hung"), 500))]);
+      expect(settled).toBe("settled");
+    } finally {
+      IDBDatabase.prototype.transaction = realTx;
+    }
   });
 });

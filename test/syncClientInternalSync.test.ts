@@ -102,7 +102,7 @@ describe("SyncClient.sync -- nothing to do", () => {
 
     const result = await client.sync();
 
-    expect(transport.delta).toHaveBeenCalledWith("myvault", []);
+    expect(transport.delta).toHaveBeenCalledWith("myvault", [], { syncedChangeId: 0 });
     expect(result).toEqual({ uploaded: 0, downloaded: 0, deleted: 0, failed: 0, updatedPluginIds: [] });
   });
 });
@@ -173,7 +173,8 @@ describe("SyncClient.sync -- upload/download core flow", () => {
 
     expect(transport.delta).toHaveBeenCalledWith(
       "myvault",
-      expect.arrayContaining([expect.objectContaining({ path: "keep.md", content_hash: keepHash })])
+      expect.arrayContaining([expect.objectContaining({ path: "keep.md", content_hash: keepHash })]),
+      { syncedChangeId: 0 }
     );
     // The upload reuses the buffer/hash already produced by the scan step above (see
     // prepareUploadFile's own comment) rather than re-reading "keep.md" a second time.
@@ -199,12 +200,47 @@ describe("SyncClient.sync -- deletion reconciliation", () => {
     const result = await client.sync();
 
     // The tombstone itself must have been sent to delta as part of the scan.
-    expect(transport.delta).toHaveBeenCalledWith("myvault", [
-      { path: "gone.md", modified_at_ms: 12345, size_bytes: 0, content_hash: "", is_deleted: true },
-    ]);
+    expect(transport.delta).toHaveBeenCalledWith(
+      "myvault",
+      [{ path: "gone.md", modified_at_ms: 12345, size_bytes: 0, content_hash: "", is_deleted: true, base_hash: "" }],
+      { syncedChangeId: 0 }
+    );
     expect(deletedFiles["gone.md"]).toBeUndefined();
     expect(result.deleted).toBe(1);
     expect(updateDeletedFiles).toHaveBeenCalledWith({});
+  });
+
+  it("keeps a tombstone added while delta was in flight -- it was never sent, so it isn't confirmed", async () => {
+    const deletedFiles: Record<string, number> = { "sent.md": 100 };
+    const transport = fakeTransport({
+      delta: vi.fn(async () => {
+        // The vault "delete" handler (main.ts) writes to the same object mid-sync.
+        deletedFiles["late.md"] = 200;
+        return { needUpload: [], needDownload: [] };
+      }),
+    });
+    const client = makeClient(transport, fakeVault(), fakeFileManager(), deletedFiles);
+
+    const result = await client.sync();
+
+    expect(deletedFiles["sent.md"]).toBeUndefined();
+    expect(deletedFiles["late.md"]).toBe(200);
+    expect(result.deleted).toBe(1);
+  });
+
+  it("keeps a tombstone re-stamped while delta was in flight (deleted again mid-sync)", async () => {
+    const deletedFiles: Record<string, number> = { "again.md": 100 };
+    const transport = fakeTransport({
+      delta: vi.fn(async () => {
+        deletedFiles["again.md"] = 300;
+        return { needUpload: [], needDownload: [] };
+      }),
+    });
+    const client = makeClient(transport, fakeVault(), fakeFileManager(), deletedFiles);
+
+    await client.sync();
+
+    expect(deletedFiles["again.md"]).toBe(300);
   });
 
   it("does NOT reconcile a pending deletion the server still lists in needDownload", async () => {
@@ -266,7 +302,7 @@ describe("SyncClient.sync -- deletion reconciliation", () => {
 
     const result = await client.sync();
 
-    expect(vault.adapter.remove).toHaveBeenCalledWith(".obsidian/bookmarks.json");
+    expect(vault.adapter.trashSystem).toHaveBeenCalledWith(".obsidian/bookmarks.json");
     expect(fileManager.trashFile).not.toHaveBeenCalled();
     expect(result.deleted).toBe(1);
   });

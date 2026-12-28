@@ -1,6 +1,7 @@
+import { prefixRange } from "./idbPrefixRange";
 import { TFile } from "obsidian";
 
-interface CachedHash {
+export interface CachedHash {
   mtime: number;
   size: number;
   hash: string;
@@ -23,8 +24,13 @@ interface CachedHash {
 export class ContentHashCache {
   private db: IDBDatabase | null = null;
 
-  async init(): Promise<void> {
-    const dbName = "pumice-content-hash-cache";
+  // scope: the vault's id -- see LastSyncedHashStore.init.
+  // Per vault since 0.0.39 (scope): it starts empty after the upgrade -- the first scan hashes
+  // every file once -- and the old shared "pumice-content-hash-cache" database is left as it is.
+  // Deleting it isn't safe while another vault window still runs an older version with it open
+  // (the delete would stay pending and block that window's next open); it's only a cache.
+  async init(scope?: string): Promise<void> {
+    const dbName = scope ? `pumice-content-hash-cache-${scope}` : "pumice-content-hash-cache";
     this.db = await new Promise((resolve) => {
       const req = indexedDB.open(dbName, 1);
       req.onupgradeneeded = () => {
@@ -125,8 +131,35 @@ export class ContentHashCache {
    * effect of something else (e.g. hashing a file to upload it) rather than asking this cache for
    * it — avoids a redundant re-hash the next time this file's status is checked.
    */
-  set(file: TFile, hash: string): void {
-    this.put(file.path, { mtime: file.stat.mtime, size: file.stat.size, hash });
+  set(file: TFile, hash: string, wire?: { hash: string; size: number; keyFingerprint: string }): void {
+    this.put(file.path, {
+      mtime: file.stat.mtime,
+      size: file.stat.size,
+      hash,
+      ...(wire ? { wireHash: wire.hash, wireSize: wire.size, keyFingerprint: wire.keyFingerprint } : {}),
+    });
+  }
+
+  // A path that no longer exists (its deletion confirmed by the server, or a server deletion
+  // applied): an entry left behind could match an unrelated later file there by mtime+size.
+  delete(path: string): void {
+    if (!this.db) return;
+    try {
+      this.db.transaction("hashes", "readwrite").objectStore("hashes").delete(path);
+    } catch {
+      /* best-effort */
+    }
+  }
+
+  deletePrefix(prefix: string): void {
+    if (!this.db) return;
+    try {
+      const range = prefixRange(prefix);
+      if (!range) return;
+      this.db.transaction("hashes", "readwrite").objectStore("hashes").delete(range);
+    } catch {
+      /* best-effort */
+    }
   }
 
   /**
@@ -159,6 +192,63 @@ export class ContentHashCache {
       } catch {
         resolve(result); // best-effort cache — treat a failed batch as a full cache miss
       }
+    });
+  }
+
+  // Reads entries from the pre-0.0.39 shared database without creating it or holding it open
+  // (an open, unlike a delete, never waits on another window's connection).
+  static readLegacy(paths: string[]): Promise<Map<string, CachedHash>> {
+    const result = new Map<string, CachedHash>();
+    return new Promise((resolveOnce) => {
+      // Settles exactly once, whichever way it ends (a completed, failed or aborted read, the
+      // database going away, or a throw in any callback): a caller waits on this before syncing.
+      let settled = false;
+      let db: IDBDatabase | null = null;
+      const resolve = (): void => {
+        if (settled) return;
+        settled = true;
+        try {
+          db?.close();
+        } catch {
+          /* already closed */
+        }
+        resolveOnce(result);
+      };
+      const guard =
+        <A extends unknown[]>(fn: (...args: A) => void) =>
+        (...args: A): void => {
+          try {
+            fn(...args);
+          } catch {
+            resolve();
+          }
+        };
+      if (paths.length === 0) return resolve();
+      let req: IDBOpenDBRequest;
+      try {
+        req = indexedDB.open("pumice-content-hash-cache");
+      } catch {
+        return resolve();
+      }
+      req.onupgradeneeded = guard(() => req.transaction?.abort()); // didn't exist: don't create it
+      req.onerror = guard(() => resolve());
+      req.onblocked = guard(() => resolve());
+      req.onsuccess = guard(() => {
+        db = req.result;
+        db.onversionchange = () => resolve(); // being deleted or upgraded elsewhere: let go
+        if (!db.objectStoreNames.contains("hashes")) return resolve();
+        const tx = db.transaction("hashes", "readonly");
+        const store = tx.objectStore("hashes");
+        for (const p of paths) {
+          const g = store.get(p);
+          g.onsuccess = guard(() => {
+            if (g.result) result.set(p, g.result as CachedHash);
+          });
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      });
     });
   }
 

@@ -14,7 +14,9 @@ export function isMergeableConfigJson(path: string): boolean {
 }
 
 const CONFLICT = Symbol("conflict");
-type Json = unknown;
+// A parsed JSON value -- plus `undefined`, for a key missing on one side (base[key] etc.). A real
+// type rather than `unknown` so `Json | typeof CONFLICT` stays a meaningful union.
+type Json = string | number | boolean | null | undefined | Json[] | { [key: string]: Json };
 
 function isPlainObject(v: Json): v is Record<string, Json> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -75,9 +77,9 @@ function mergeObject(
  */
 export function mergeConfigJson(baseText: string, localText: string, remoteText: string): string | null {
   try {
-    const base: Json = JSON.parse(baseText);
-    const local: Json = JSON.parse(localText);
-    const remote: Json = JSON.parse(remoteText);
+    const base = JSON.parse(baseText) as Json;
+    const local = JSON.parse(localText) as Json;
+    const remote = JSON.parse(remoteText) as Json;
     const merged = mergeValue(base, local, remote);
     if (merged === CONFLICT || merged === undefined) return null;
     return JSON.stringify(merged, null, 2);

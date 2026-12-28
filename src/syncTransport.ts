@@ -16,6 +16,19 @@ export interface LocalFileMetaWire {
   size_bytes: number;
   content_hash: string;
   is_deleted: boolean;
+  // Tombstones only: the hash of the server version this device last had at the path. The server
+  // deletes only that version (see pumice-server's conditional delete).
+  base_hash?: string;
+  // A tombstone's deleted version itself (its hash as the server stores it), when known.
+  local_hash?: string;
+}
+
+export interface DeltaOptions {
+  // The server change id as of this device's last full sync that applied everything.
+  syncedChangeId?: number;
+  // The latestChangeStamp that came with it -- the server trusts the id only while its row still
+  // carries this (a restored DB, or another server, reissues ids).
+  syncedChangeStamp?: number;
 }
 
 export interface RemoteFileMetaWire {
@@ -29,6 +42,12 @@ export interface RemoteFileMetaWire {
 export interface DeltaResult {
   needUpload: string[];
   needDownload: RemoteFileMetaWire[];
+  // Tombstones the server didn't apply: its version there isn't the one this device had. Those
+  // paths are in needDownload too, so the server version comes back.
+  conflicts?: string[];
+  // The vault's latest change id as of this Delta (absent from an older server).
+  latestChangeId?: number;
+  latestChangeStamp?: number;
 }
 
 // Already fully prepared by SyncClient -- E2EE-encrypted (or not, if E2EE is off) and hashed.
@@ -104,7 +123,7 @@ export interface HistoryVersionDownload {
 }
 
 export interface SyncTransport {
-  delta(vaultId: string, localFiles: LocalFileMetaWire[]): Promise<DeltaResult>;
+  delta(vaultId: string, localFiles: LocalFileMetaWire[], options?: DeltaOptions): Promise<DeltaResult>;
 
   // Resolves once every file in `files` has been acked (onAck called for each) -- a whole-batch
   // transport failure (dropped connection etc.) should reject rather than resolve, so the

@@ -33,7 +33,45 @@ describe("WsSyncTransportAdapter.delta", () => {
     expect(result).toEqual({
       needUpload: ["a.md"],
       needDownload: [{ path: "b.md", modified_at_ms: 1000, size_bytes: 5, content_hash: "h", is_deleted: false }],
+      conflicts: [],
+      latestChangeId: undefined,
+      latestChangeStamp: undefined,
     });
+  });
+});
+
+describe("WsSyncTransportAdapter.delta -- conditional deletes", () => {
+  it("sends a tombstone's baseHash and the request's syncedChangeId, and reads back conflicts and latestChangeId", async () => {
+    const ws = fakeWs();
+    ws.request.mockResolvedValue({ needUpload: [], needDownload: [], conflicts: ["gone.md"], latestChangeId: 42, latestChangeStamp: 4242 });
+    const adapter = new WsSyncTransportAdapter(ws as any);
+
+    const result = await adapter.delta(
+      "vault1",
+      [{ path: "gone.md", modified_at_ms: 9, size_bytes: 0, content_hash: "", is_deleted: true, base_hash: "b1", local_hash: "l1" }],
+      { syncedChangeId: 7, syncedChangeStamp: 707 }
+    );
+
+    expect(ws.request).toHaveBeenCalledWith("delta_req", {
+      vaultId: "vault1",
+      syncedChangeId: 7,
+      syncedChangeStamp: 707,
+      localFiles: [{ path: "gone.md", modifiedAtMs: 9, sizeBytes: 0, contentHash: "", isDeleted: true, baseHash: "b1", localHash: "l1" }],
+    });
+    expect(result.conflicts).toEqual(["gone.md"]);
+    expect(result.latestChangeId).toBe(42);
+    expect(result.latestChangeStamp).toBe(4242);
+  });
+
+  it("an older server's reply (no conflicts/latestChangeId) reads as none", async () => {
+    const ws = fakeWs();
+    ws.request.mockResolvedValue({ needUpload: [], needDownload: [] });
+    const adapter = new WsSyncTransportAdapter(ws as any);
+
+    const result = await adapter.delta("vault1", []);
+
+    expect(result.conflicts).toEqual([]);
+    expect(result.latestChangeId).toBeUndefined();
   });
 });
 

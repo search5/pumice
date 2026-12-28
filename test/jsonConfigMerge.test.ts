@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isMergeableConfigJson, mergeConfigJson } from "./jsonConfigMerge";
+import { isMergeableConfigJson, mergeConfigJson } from "../src/jsonConfigMerge";
 
 const j = (v: unknown) => JSON.stringify(v, null, 2);
 
@@ -31,6 +31,10 @@ describe("mergeConfigJson", () => {
   it("returns null when both sides set the same key differently", () => {
     const base = { graph: true };
     expect(mergeConfigJson(j(base), j({ graph: false }), j({ graph: "x" }))).toBeNull();
+  });
+
+  it("returns null for arrays of non-strings (no set semantics for them) instead of merging by reference", () => {
+    expect(mergeConfigJson(j([]), j([{ id: "a" }]), j([{ id: "b" }]))).toBeNull();
   });
 
   it("returns null for unparsable input", () => {
