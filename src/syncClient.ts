@@ -7,6 +7,7 @@ import { isMergeableConfigJson, mergeConfigJson } from "./jsonConfigMerge";
 import { isServerMtimePinnedPath, resolveReportedMtime } from "./serverMtimePin";
 import type { CachedHash } from "./contentHashCache";
 import { isIgnoredPath } from "./ignoreRule";
+import { errorMessage } from "./errorMessage";
 
 // A deleted file's version, recorded with its tombstone (stamp: that tombstone's value -- it says
 // nothing about a later tombstone at the same path).
@@ -292,6 +293,9 @@ export class SyncClient {
   // Paths whose download still failed after the in-sync retries (last sync) -- main.ts keeps the
   // queued pushes for them instead of treating them as covered by the Delta.
   public failedDownloadPaths = new Set<string>();
+  // Why each path's download last failed, and which path+reason lines were already logged (this sync).
+  private downloadFailureReasons = new Map<string, string>();
+  private downloadFailuresLogged = new Set<string>();
   // What uploadFileBatch actually sent per path: the scan's hash can be stale (a ContentHashCache
   // hit, then the file changed before the upload re-read it).
   private uploadedHashByPath = new Map<string, string>();
@@ -591,6 +595,8 @@ export class SyncClient {
 
   public async sync(): Promise<SyncResult> {
     this.rejectedDeletions = new Set();
+    this.downloadFailureReasons = new Map();
+    this.downloadFailuresLogged = new Set();
     this.unstorablePaths = new Set();
     this.adoptedServerPaths = new Set();
     let retries = 3;
@@ -860,12 +866,16 @@ export class SyncClient {
     // onFile returns whether the file was accepted -- the transport tallies
     // downloadedCount/failedPaths from that and from any exception it throws (see
     // WsSyncTransportAdapter.downloadBatch), so this no longer needs its own outer try/catch.
-    return this.transport.downloadBatch(vaultId, paths, async (file) => {
+    return this.transport.downloadBatch(vaultId, paths, (file) => this.logDownloadFailure(file.path, async () => {
       this.reportProgress("download", ++progressState.done, progressState.total);
 
       const calculatedHash = await sha256(file.data);
       if (calculatedHash !== file.contentHash) {
         console.error(`Hash verification failed for downloaded file: ${file.path}`);
+        this.reportDownloadFailure(
+          file.path,
+          `received content hash ${calculatedHash.slice(0, 12)} does not match the server's ${file.contentHash.slice(0, 12)}`
+        );
         return false;
       }
 
@@ -1066,7 +1076,29 @@ export class SyncClient {
       }
 
       return true;
-    });
+    }));
+  }
+
+  // Runs one downloaded file's handling and writes why it failed to the sync diagnostics log: on mobile
+  // there's no console to read the console.error from (docs/specs/download-failure-reasons.md). The
+  // error is rethrown for the transport, which counts the path as failed as before.
+  private async logDownloadFailure(path: string, run: () => Promise<boolean>): Promise<boolean> {
+    try {
+      return await run();
+    } catch (e: unknown) {
+      this.reportDownloadFailure(path, errorMessage(e));
+      throw e;
+    }
+  }
+
+  // The reason is kept for the "still failing" summary; the line itself is written once per path and
+  // reason per sync (a retry of the same failure doesn't repeat it).
+  private reportDownloadFailure(path: string, reason: string): void {
+    this.downloadFailureReasons.set(path, reason);
+    const key = `${path}\u0000${reason}`;
+    if (this.downloadFailuresLogged.has(key)) return;
+    this.downloadFailuresLogged.add(key);
+    this.onLog?.("warn", `Download of ${path} failed: ${reason}`);
   }
 
   // Extracted from internalSync's 3-2 step (see runDownloads's own comment for why deletions and
@@ -1725,7 +1757,12 @@ export class SyncClient {
       downloadCount += downloadedCount;
 
       if (failedPaths.length > 0) {
-        const message = `${failedPaths.length} download(s) still failing after ${DOWNLOAD_RETRY_ATTEMPTS} in-sync retries: ${formatPathList(failedPaths)}`;
+        const message = `${failedPaths.length} download(s) still failing after ${DOWNLOAD_RETRY_ATTEMPTS} in-sync retries: ${formatPathList(
+          failedPaths.map((p) => {
+            const reason = this.downloadFailureReasons.get(p);
+            return reason ? `${p} (${reason})` : p;
+          })
+        )}`;
         console.warn(message);
         this.onLog?.("warn", message);
       }
