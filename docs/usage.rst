@@ -143,8 +143,15 @@ synced version to compare both sides against:
        still backed up first, as ``<name>.sync-conflict-<timestamp>.<ext>``
        — nothing is silently lost.
    * - Client wins
-     - The local version is kept as-is; the incoming server version for
-       that file is skipped for this sync.
+     - The local version is kept as-is; the incoming server version is saved
+       next to it as ``<name>.sync-conflict-<timestamp>.<ext>``.
+
+The mode only matters when the file was changed on both sides. A file that
+is identical on both sides is left alone, and a file you have not edited
+since the last sync simply takes the newer server version, in both modes,
+without a backup copy. If the backup copy cannot be written (for example
+the disk is full), the local file is kept as it is and the sync tries again
+later.
 
 End-to-end encryption (E2EE)
 -------------------------------

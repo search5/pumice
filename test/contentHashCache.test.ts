@@ -259,3 +259,17 @@ describe("ContentHashCache.readLegacy -- always settles", () => {
     }
   });
 });
+
+describe("ContentHashCache.peek", () => {
+  it("returns the entry only while mtime and size still match, and never writes", async () => {
+    const cache = await newCache("peekScope");
+    const file = fakeFile("n/a.pdf", 100, 10);
+    expect(await cache.peek(file)).toBeNull(); // nothing cached, and asking does not create an entry
+    expect(await cache.peek(file)).toBeNull();
+    cache.setMany([{ file, hash: "h1" }]);
+    expect((await cache.peek(file))?.hash).toBe("h1");
+    expect(await cache.peek(fakeFile("n/a.pdf", 101, 10))).toBeNull(); // mtime moved
+    expect(await cache.peek(fakeFile("n/a.pdf", 100, 11))).toBeNull(); // size moved
+    expect((await cache.peek(file))?.hash).toBe("h1"); // the stale lookups left it alone
+  });
+});

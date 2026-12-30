@@ -266,6 +266,8 @@ export class SyncClient {
   // Paths whose download was accepted but deliberately not written (see checkRemovedMidSync) -- a
   // set, so a file in a batch that's retried counts once.
   private skippedDownloadPaths = new Set<string>();
+  // Downloads accepted without writing anything because the local copy already had the content.
+  private unchangedDownloadPaths = new Set<string>();
   // For the caller of a pushed change: it was skipped and needs a full sync to settle.
   public get skippedDownloadCount(): number {
     return this.skippedDownloadPaths.size;
@@ -752,6 +754,23 @@ export class SyncClient {
     return tombstone !== undefined && tombstone !== this.sentTombstones.get(path);
   }
 
+  // A download that was held back (the local file is kept as it is) and counts as failed. A full sync
+  // retries it and shows it. A pushed change has no such follow-up -- its result is not looked at --
+  // so it is marked as skipped: main.ts then schedules a full sync soon.
+  private heldBack(path: string): false {
+    if (!this.inFullSync) this.skippedDownloadPaths.add(path);
+    return false;
+  }
+
+  // The local file is kept and its conflict copy could not be written: not a failure to retry at once
+  // (the same error would come), but not silent either. The cursor stays put; the path is marked as
+  // skipped, so it is not counted as downloaded and a pushed change gets a full sync soon (main.ts).
+  private keptWithoutCopy(path: string): true {
+    this.cursorBlockers.add(path);
+    this.skippedDownloadPaths.add(path);
+    return true;
+  }
+
   // Doesn't write the download back, keeps the tombstone and records no merge base -- the next
   // Delta settles it. But that tombstone will delete the server's (newer) version, so its content
   // is kept as a conflict copy rather than lost. Accepted, not a failure: retrying would only hit
@@ -918,7 +937,57 @@ export class SyncClient {
       // and pops a "merge conflict" notice on every sync): Delta already decided the server's copy
       // is the one to keep, so it is adopted as-is, like the server-merged config files above.
       const serverAuthoritative = this.isPluginFolderFile(currentPath);
+
+      // A local copy that is byte-identical to the download, or that was not touched since the last
+      // sync, is not a conflict (docs/specs/download-identical-no-conflict.md). Without this check a
+      // file the merge never handles (images, PDFs, ...) got a ".sync-conflict" copy of itself.
+      let localUntouched = false;
       if (exists && !serverMerged && !serverAuthoritative) {
+        const before = await this.diskStat(currentPath);
+        let verdict: "identical" | "untouched" | "changed" = "changed";
+        try {
+          verdict = await this.classifyLocalCopy(currentPath, before, plainData.byteLength, plainHashForCache);
+          // The user may have saved while that ran: then the verdict describes a version that is gone,
+          // and neither adopting nor skipping may act on it -- it is treated as a real conflict.
+          if (verdict !== "changed" && !(await this.localStatUnchanged(currentPath, before))) verdict = "changed";
+        } catch (e: unknown) {
+          // Not told apart from a file that has local edits: overwriting it could lose them, and
+          // backing it up fails for the same reason. It is left as it is. The reason goes to the diagnostics
+          // log: mobile has no console.
+          console.error(`Could not compare the local copy of ${currentPath} with the download:`, e);
+          // Deleted meanwhile (that is why the read failed): the server's newer version is kept as a
+          // copy, which is not a failure.
+          const removedWhileComparing = await this.checkRemovedMidSync(currentPath, plainData, calculatedHash);
+          if (removedWhileComparing !== null) return removedWhileComparing;
+          this.reportDownloadFailure(currentPath, `the local copy could not be compared with the download (${errorMessage(e)}); left as it is`);
+          // A failed download: shown in the sync result and retried, like any other. (Returning true
+          // would hide it and, with the cursor held, stall the vault without a word.)
+          return this.heldBack(currentPath);
+        }
+        if (verdict === "identical") {
+          const removedAfterCheck = await this.checkRemovedMidSync(currentPath, plainData, calculatedHash);
+          if (removedAfterCheck !== null) return removedAfterCheck;
+          // Same bytes, but an older mtime than the server's: the server decides a differing hash by
+          // mtime, so left alone the file would come down again on every sync. The identical bytes are
+          // written with the server's mtime, after which the next Delta settles it by an upload.
+          const rewritten = !!before && before.mtime < currentMtime;
+          if (rewritten) {
+            await this.writeSelfPath(currentPath, () => writeBinaryByPath(this.vault, currentPath, plainData, currentMtime));
+            this.adoptedServerPaths.add(currentPath);
+          }
+          const indexed = this.vault.getAbstractFileByPath(currentPath);
+          // The hash cache is keyed by the index's stat: a hash is put there only while the index
+          // agrees with the disk (else it would be stored under the stat of different content).
+          const indexIsCurrent = rewritten || !before || !(indexed instanceof TFile) || (Math.abs(indexed.stat.mtime - before.mtime) < 1 && indexed.stat.size === before.size);
+          await this.recordServerVersionInSync(currentPath, plainHashForCache, calculatedHash, file.data.byteLength, currentMtime, calculatedHash, indexIsCurrent);
+          this.clearSentTombstone(currentPath);
+          if (!rewritten) this.unchangedDownloadPaths.add(currentPath);
+          return true;
+        }
+        localUntouched = verdict === "untouched";
+      }
+
+      if (exists && !serverMerged && !serverAuthoritative && !localUntouched) {
         // Text files always attempt a 3-way merge first, regardless of settings.conflictResolution
         // -- tryAutoMergeConflict() itself gates on isTextFilePath() (see its own comment), so
         // this call is unconditional here (see 16_conflict_resolution_텍스트_상시병합.md). It
@@ -1016,10 +1085,10 @@ export class SyncClient {
             new Notice(t("plugins.sync.msg-conflict-backup-created", "Conflict backup created: {{filename}}", { filename: pathUtil.basename(conflictPath) }));
           } catch (backupErr) {
             // Not kept anywhere: the server's version isn't counted as seen (no server hash, the
-            // cursor stays put) -- still not a failure, see the return below.
+            // cursor stays put) -- still not a failure, see keptWithoutCopy.
             console.error(`Failed to create conflict backup for ${currentPath}:`, backupErr);
-            this.cursorBlockers.add(currentPath);
-            return true;
+            this.reportDownloadFailure(currentPath, `the server's version could not be saved as a conflict copy (${errorMessage(backupErr)}); the local file was kept`);
+            return this.keptWithoutCopy(currentPath);
           }
           // The server's version was seen (and kept as a copy) -- a later delete here must know it.
           this.lastSyncedHashStore?.setServerHash(currentPath, calculatedHash);
@@ -1032,7 +1101,15 @@ export class SyncClient {
             const conflictPath = await this.backupLocalVersion(currentPath);
             new Notice(t("plugins.sync.msg-conflict-backup-created", "Conflict backup created: {{filename}}", { filename: pathUtil.basename(conflictPath) }));
           } catch (backupErr) {
+            // The local edits are not kept anywhere: overwriting would lose them. The file stays as
+            // it is, and the cursor stays put.
             console.error(`Failed to create conflict backup for ${currentPath}:`, backupErr);
+            // The user may have deleted the file meanwhile (that is why reading it failed): then it is
+            // the server's version that is kept as a copy.
+            const removedDuringBackup = await this.checkRemovedMidSync(currentPath, plainData, calculatedHash);
+            if (removedDuringBackup !== null) return removedDuringBackup;
+            this.reportDownloadFailure(currentPath, `the local copy could not be saved as a conflict copy (${errorMessage(backupErr)}); left as it is`);
+            return this.keptWithoutCopy(currentPath);
           }
         }
       }
@@ -1049,34 +1126,130 @@ export class SyncClient {
         this.adoptedServerPaths.add(currentPath);
 
         // Seeds the same cache Publish's diff scan reads from, so a file that just arrived via
-        // regular sync doesn't get re-read and re-hashed the next time Publish checks it.
-        if (this.hashCache) {
-          const written = this.vault.getAbstractFileByPath(currentPath);
-          // Under E2EE with the wire hash too (the server's hash of this version, made with the
-          // current key): a later delete of the file names exactly this version (local_hash).
-          const fpNow = await this.currentKeyFingerprint();
-          if (written instanceof TFile) {
-            this.hashCache.set(written, plainHashForCache, fpNow ? { hash: calculatedHash, size: file.data.byteLength, keyFingerprint: fpNow } : undefined);
-          }
-        }
-
-        // Only recorded as "confirmed in sync with server" when the server's own content was
-        // taken as-is -- a merge produces content the server doesn't have yet, so that path
-        // must not be marked synced until the merged result is actually uploaded. Keyed on
-        // calculatedHash (the wire/ciphertext hash under E2EE, same as plain hash otherwise)
-        // to match the hash space Delta/history use server-side -- NOT plainHashForCache,
-        // which is deliberately the plaintext hash instead (see its own comment above).
-        this.lastSyncedHashStore?.set(currentPath, serverMerged ? plainHashForCache : calculatedHash, currentMtime);
+        // regular sync doesn't get re-read and re-hashed the next time Publish checks it. Only
+        // recorded as "confirmed in sync with server" when the server's own content was taken as-is
+        // -- a merge produces content the server doesn't have yet, so that path must not be marked
+        // synced until the merged result is actually uploaded. Keyed on calculatedHash (the
+        // wire/ciphertext hash under E2EE, same as plain hash otherwise) to match the hash space
+        // Delta/history use server-side -- NOT plainHashForCache, which is the plaintext hash.
+        await this.recordServerVersionInSync(
+          currentPath, plainHashForCache, calculatedHash, file.data.byteLength, currentMtime,
+          serverMerged ? plainHashForCache : calculatedHash
+        );
       }
 
       // Only the tombstone this Delta sent (the server's newer version won over it) -- one the user
       // set since is theirs to keep.
-      if (this.deletedFiles[currentPath] !== undefined && this.deletedFiles[currentPath] === this.sentTombstones.get(currentPath)) {
-        delete this.deletedFiles[currentPath];
-      }
+      this.clearSentTombstone(currentPath);
 
       return true;
     }));
+  }
+
+  // Records a version taken from the server as "in sync": the hash cache Publish reads (with the wire
+  // hash too under E2EE, so a later delete of the file names exactly this version) and the
+  // last-synced record (storeHash, in the hash space that record uses).
+  private async recordServerVersionInSync(
+    path: string,
+    plainHash: string,
+    wireHash: string,
+    wireSize: number,
+    mtimeMs: number,
+    storeHash: string,
+    updateHashCache = true
+  ): Promise<void> {
+    if (this.hashCache && updateHashCache) {
+      const written = this.vault.getAbstractFileByPath(path);
+      if (written instanceof TFile) {
+        const fp = await this.currentKeyFingerprint();
+        this.hashCache.set(written, plainHash, fp ? { hash: wireHash, size: wireSize, keyFingerprint: fp } : undefined);
+      }
+    }
+    this.lastSyncedHashStore?.set(path, storeHash, mtimeMs);
+  }
+
+  // Only the tombstone this Delta sent (the server's newer version won over it) -- one the user set
+  // since is theirs to keep.
+  private clearSentTombstone(path: string): void {
+    if (this.deletedFiles[path] !== undefined && this.deletedFiles[path] === this.sentTombstones.get(path)) {
+      delete this.deletedFiles[path];
+    }
+  }
+
+  // How the local copy of a file being downloaded relates to the download and to the last sync:
+  //  - "identical": same plaintext as the download (size is compared first: a different size cannot
+  //    be identical, so the file is not even hashed);
+  //  - "untouched": different, but exactly the version recorded at the last sync (never edited here);
+  //  - "changed": anything else, including no record of a last sync.
+  private async classifyLocalCopy(
+    path: string,
+    stat: { mtime: number; size: number } | null,
+    downloadSize: number,
+    downloadPlainHash: string
+  ): Promise<"identical" | "untouched" | "changed"> {
+    const local = this.localHashes(path, stat);
+    if (!stat || stat.size === downloadSize) {
+      if ((await local.plain()) === downloadPlainHash) return "identical";
+    }
+    const lastSynced = await this.lastSyncedHashStore?.get(path);
+    if (!lastSynced) return "changed";
+    return (await local.sync()) === lastSynced ? "untouched" : "changed";
+  }
+
+  // The local file's hashes, each worked out only when asked for: `plain`, and `sync` -- the hash in the
+  // space the last-synced record uses (the ciphertext hash under E2EE; encryption is deterministic, see
+  // encryptData -- else the same as `plain`). Under E2EE the file is encrypted only when `sync` is
+  // needed, not for the identical check.
+  //
+  // The hash cache is only read (ContentHashCache.peek), never written from here: a save while the file is
+  // being hashed would otherwise store the old content's hash under the new stat. It is keyed by
+  // Obsidian's index (TFile.stat), which lags behind the disk when another program rewrote the file, so
+  // it is used only where the disk's own stat (`disk`) agrees with the index; otherwise the file is read.
+  private localHashes(path: string, disk: { mtime: number; size: number } | null): { plain: () => Promise<string>; sync: () => Promise<string> } {
+    const memo = <T>(fn: () => Promise<T>): (() => Promise<T>) => {
+      let p: Promise<T> | undefined;
+      return () => (p ??= fn());
+    };
+    const read = memo(() => readBinaryByPath(this.vault, path));
+    const cached = memo(async () => {
+      const file = this.vault.getAbstractFileByPath(path);
+      if (!this.hashCache || !(file instanceof TFile)) return null;
+      // mtime is compared with a millisecond of slack: the disk may report a fraction the index lacks
+      if (disk && (Math.abs(file.stat.mtime - disk.mtime) >= 1 || file.stat.size !== disk.size)) return null;
+      return this.hashCache.peek(file);
+    });
+    const plain = memo(async () => (await cached())?.hash ?? sha256(await read()));
+    const sync = memo(async () => {
+      if (!this.e2eeEnabled()) return plain();
+      const entry = await cached();
+      if (entry?.wireHash !== undefined && entry.keyFingerprint === (await this.currentKeyFingerprint())) return entry.wireHash;
+      return (await this.getFileMetadataFromBuffer(await read(), path)).hash;
+    });
+    return { plain, sync };
+  }
+
+  // The file's stat as the disk reports it (the adapter), falling back to Obsidian's index where the
+  // adapter has none. The index is refreshed by a file watcher and can lag behind another program.
+  private async diskStat(path: string): Promise<{ mtime: number; size: number } | null> {
+    try {
+      const disk = await this.vault.adapter.stat(path);
+      if (disk) return { mtime: disk.mtime, size: disk.size };
+    } catch {
+      /* no disk stat: the index's is used */
+    }
+    try {
+      return await statByPath(this.vault, path);
+    } catch {
+      return null; // no stat at all: the size check is skipped and the file is compared by content
+    }
+  }
+
+  private async localStatUnchanged(path: string, before: { mtime: number; size: number } | null): Promise<boolean> {
+    if (!before) return true;
+    const after = await this.diskStat(path);
+    // Gone (or unreadable) now although it was there a moment ago: it changed.
+    // 1 ms of slack: the disk may report a fraction where the index (the fallback) has whole ms
+    return !!after && Math.abs(after.mtime - before.mtime) < 1 && after.size === before.size;
   }
 
   // Runs one downloaded file's handling and writes why it failed to the sync diagnostics log: on mobile
@@ -1571,6 +1744,7 @@ export class SyncClient {
     let uploadCount = 0;
     let downloadCount = 0;
     this.skippedDownloadPaths = new Set();
+    this.unchangedDownloadPaths = new Set();
     this.inFullSync = true;
     this.uploadedHashByPath = new Map();
     let deleteCount = 0;
@@ -1800,7 +1974,7 @@ export class SyncClient {
       uploaded: uploadCount,
       // Only skips in downloads that were finally accepted -- a path whose batch failed for good was
       // never counted, so subtracting it would undercount (even below zero).
-      downloaded: downloadCount - [...this.skippedDownloadPaths].filter((p) => !this.failedDownloadPaths.has(p)).length,
+      downloaded: downloadCount - [...new Set([...this.skippedDownloadPaths, ...this.unchangedDownloadPaths])].filter((p) => !this.failedDownloadPaths.has(p)).length,
       deleted: deleteCount,
       failed: failedUploadPaths.length + failedDownloadPaths.length,
       updatedPluginIds: derivePluginIdsFromPaths(

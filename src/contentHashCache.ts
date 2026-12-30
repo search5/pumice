@@ -70,6 +70,17 @@ export class ContentHashCache {
   }
 
   /**
+   * The cached entry for `file` while its mtime and size are still what they were, else null. Never
+   * computes and never writes: for a caller that is only comparing, and must not leave a hash behind
+   * that belongs to content the file no longer has (getHash() stores what it computed under the
+   * stat it reads afterwards, which a save during the computation changes).
+   */
+  async peek(file: TFile): Promise<CachedHash | null> {
+    const cached = await this.get(file.path);
+    return cached && cached.mtime === file.stat.mtime && cached.size === file.stat.size ? cached : null;
+  }
+
+  /**
    * Returns file's content hash, reusing the cached value when its mtime+size haven't changed.
    * When `prefetched` is passed (see getMany()), the lookup is a plain Map#get() instead of a
    * fresh IndexedDB transaction -- the caller is expected to have prefetched every path it's

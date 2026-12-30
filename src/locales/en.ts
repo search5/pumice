@@ -239,7 +239,7 @@ export const en: Record<string, string> = {
   "status.sync-error": "Sync error",
 
   "settings.option-conflict-resolution": "Conflict resolution method",
-  "settings.option-conflict-resolution-desc": "Text files (notes, .json, .css, .js, .base, .canvas) are always merged automatically first — this setting only decides which side wins for other file types, or for a text file with no earlier synced version to merge against. Whichever side doesn't win is always kept as a .sync-conflict backup copy, never silently discarded.",
+  "settings.option-conflict-resolution-desc": "Text files (notes, .json, .css, .js, .base, .canvas) are always merged automatically first — this setting only decides which side wins for other file types, or for a text file with no earlier synced version to merge against. When both sides changed the file, the side that doesn't win is kept as a .sync-conflict backup copy, never silently discarded. A file that is identical on both sides, or that you have not edited since the last sync, is not a conflict: it gets no backup copy.",
   "settings.option-conflict-server-wins": "Server wins",
   "settings.option-conflict-client-wins": "Client wins",
 

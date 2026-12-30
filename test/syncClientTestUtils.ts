@@ -107,3 +107,11 @@ export function makeClient(
     updateDeletedFiles
   );
 }
+
+// A hash cache that never has anything cached (peek finds nothing). `set` is the spy tests assert on.
+export function fakeHashCache() {
+  return {
+    set: vi.fn(),
+    peek: vi.fn(async (_file: unknown): Promise<{ mtime: number; size: number; hash: string; wireHash?: string; wireSize?: number; keyFingerprint?: string } | null> => null),
+  };
+}

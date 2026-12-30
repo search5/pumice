@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Downloading a file whose local copy is byte-identical, or was not touched since the last
+  sync, no longer creates a `.sync-conflict` copy. Before, images, PDFs and other files the
+  merge does not handle got a conflict copy of themselves (44 at once were seen). An identical
+  copy with an older modification time is rewritten with the server's time so it is not
+  downloaded again on every sync. The comparison reads the disk's own file status and skips a
+  cached hash when Obsidian's index is out of date.
+- A file that was not edited here since the last sync is now overwritten by the newer server
+  version without a conflict copy, also under "client-wins" (before, the remote version was
+  saved as a copy and the file kept). Only a file with local edits is a conflict.
+- A file that cannot be compared with its download (for example it cannot be read) is left as
+  it is instead of being overwritten, and counts as a failed download: the reason is written to
+  the sync diagnostics log and it is retried. Likewise, with "server-wins", a file whose conflict
+  copy cannot be written (disk full) is no longer overwritten: it is kept, the reason is logged,
+  and a full sync is scheduled soon when the change was pushed.
+- Files left as they are because they were already identical are not counted as downloaded.
+
 ## [0.0.35] - 2026-08-15
 
 ### Added

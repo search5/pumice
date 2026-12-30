@@ -4,7 +4,7 @@ import { TFile, TFolder } from "obsidian";
 import { SyncClient } from "../src/syncClient";
 import { LastSyncedHashStore } from "../src/lastSyncedHashStore";
 import { getDefaultSettings } from "../src/settings";
-import { fakeFileManager, fakeTransport, fakeVault, sha256, type FakeVault } from "./syncClientTestUtils";
+import { fakeFileManager, fakeTransport, fakeVault, sha256, type FakeVault, fakeHashCache } from "./syncClientTestUtils";
 
 // Tombstones main.ts's vault "delete"/"rename" handlers add while a sync is already running (they
 // write to the same deletedFiles object SyncClient holds), and the merge-base store around local
@@ -1876,7 +1876,7 @@ describe("SyncClient -- thirteenth review", () => {
     const content = new TextEncoder().encode("theirs").buffer;
     const written = makeFile("d.md", content);
     vault.getAbstractFileByPath.mockImplementation((p: string) => (p === "d.md" ? written : null));
-    const cache = { set: vi.fn(), getMany: vi.fn(async () => new Map()), setMany: vi.fn(), delete: vi.fn(), deletePrefix: vi.fn() };
+    const cache = { ...fakeHashCache(), getMany: vi.fn(async () => new Map()), setMany: vi.fn(), delete: vi.fn(), deletePrefix: vi.fn() };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const client = makeClient(fakeTransport(), vault, fakeFileManager(), {}, hashStore(), async () => {}, { e2eePassword: "pw", hashCache: cache });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any

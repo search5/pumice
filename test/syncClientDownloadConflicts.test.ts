@@ -5,7 +5,7 @@ import { getDefaultSettings, type ConflictResolution } from "../src/settings";
 import type { DownloadedFileWire, HistoryVersionEntry, SyncTransport } from "../src/syncTransport";
 import type { LastSyncedHashStore } from "../src/lastSyncedHashStore";
 import type { ContentHashCache } from "../src/contentHashCache";
-import { fakeFileManager, fakeTransport, fakeVault, sha256, type FakeVault } from "./syncClientTestUtils";
+import { fakeFileManager, fakeTransport, fakeVault, sha256, type FakeVault, fakeHashCache } from "./syncClientTestUtils";
 
 // downloadFileBatch's conflict-resolution matrix (see 16_conflict_resolution_텍스트_상시병합.md):
 // text files (isTextFilePath()) always attempt a 3-way merge first, unconditionally --
@@ -334,7 +334,7 @@ describe("SyncClient downloadFileBatch -- unconditional text merge sub-cases", (
     vault.readBinary.mockResolvedValue(enc(local));
 
     const lastSyncedHashStore = { get: vi.fn(async () => baseHash), set: vi.fn(), setServerHash: vi.fn() };
-    const hashCache = { set: vi.fn() };
+    const hashCache = fakeHashCache();
     // "client-wins" configured here on purpose: if the merge attempt were (wrongly) gated by
     // config, client-wins would skip the download and back up the remote content instead of
     // ever touching modifyBinary with it -- seeing the remote content written directly proves
@@ -379,7 +379,7 @@ describe("SyncClient downloadFileBatch -- unconditional text merge sub-cases", (
     vault.readBinary.mockResolvedValue(enc(local));
 
     const lastSyncedHashStore = { get: vi.fn(async () => baseHash), set: vi.fn(), setServerHash: vi.fn() };
-    const hashCache = { set: vi.fn() };
+    const hashCache = fakeHashCache();
     const client = makeClientEx(transport, vault, fakeFileManager(), { conflictResolution: "client-wins", lastSyncedHashStore, hashCache });
 
     await client.applyPushedFileChange({ path, modified_at_ms: 200, size_bytes: remoteData.byteLength, content_hash: remoteHash, is_deleted: false });
@@ -428,7 +428,7 @@ describe("SyncClient downloadFileBatch -- unconditional text merge sub-cases", (
       vault.readBinary.mockResolvedValue(enc(local));
 
       const lastSyncedHashStore = { get: vi.fn(async () => baseHash), set: vi.fn(), setServerHash: vi.fn() };
-      const hashCache = { set: vi.fn() };
+      const hashCache = fakeHashCache();
       const client = makeClientEx(transport, vault, fakeFileManager(), { conflictResolution, lastSyncedHashStore, hashCache });
 
       await client.applyPushedFileChange({ path, modified_at_ms: 300, size_bytes: remoteData.byteLength, content_hash: remoteHash, is_deleted: false });

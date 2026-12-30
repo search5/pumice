@@ -234,7 +234,7 @@ export const ko: Record<string, string> = {
   "status.sync-error": "동기화 오류",
 
   "settings.option-conflict-resolution": "충돌 해결 방식",
-  "settings.option-conflict-resolution-desc": "텍스트 파일(노트, .json, .css, .js, .base, .canvas)은 항상 먼저 자동으로 병합됩니다 — 이 설정은 그 외 파일 형식이거나, 병합 기준이 될 이전 동기화 버전이 없는 텍스트 파일의 경우에만 어느 쪽이 우선할지를 결정합니다. 어느 쪽을 택하든, 선택되지 않은 쪽은 항상 .sync-conflict 백업 파일로 남고 조용히 버려지지 않습니다.",
+  "settings.option-conflict-resolution-desc": "텍스트 파일(노트, .json, .css, .js, .base, .canvas)은 항상 먼저 자동으로 병합됩니다 — 이 설정은 그 외 파일 형식이거나, 병합 기준이 될 이전 동기화 버전이 없는 텍스트 파일의 경우에만 어느 쪽이 우선할지를 결정합니다. 양쪽이 모두 바뀐 파일은 선택되지 않은 쪽이 .sync-conflict 백업 파일로 남고 조용히 버려지지 않습니다. 양쪽 내용이 같거나, 마지막 동기화 뒤에 이 기기에서 고치지 않은 파일은 충돌이 아니므로 백업 파일이 생기지 않습니다.",
   "settings.option-conflict-server-wins": "서버 우선",
   "settings.option-conflict-client-wins": "클라이언트 우선",
 
